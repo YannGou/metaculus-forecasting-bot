@@ -96,7 +96,8 @@ pay for the same questions. On GitHub, `BOT_ON` must then be absent or `no`.
 4. Give it four environment variables: `METACULUS_TOKEN`, `OPENROUTER_API_KEY` (see step 2 above for its limit),
    `MEMORY_URL` (the address of step 2) and `BOT_MODE`.
 5. Set `BOT_MODE` to `check`, deploy, then use *Trigger Run* and read the log. Do the same with `test` (about $0.70 in
-   all, once a day at most), then with `run`. **A change of variable is applied by the next deploy only.**
+   all, once a day at most), then with `run`: the bot waits by itself for the first day of the practice round. **A change
+   of variable is applied by the next deploy only.** Never use *Trigger Run* while a run is going: Render cancels that run.
 
 Render sends an e-mail when a run ends with an error. The bot uses this as its alarm: a run ends with an error only
 when there is something to tell, at most once a day for each problem, and the log of that run says what it is.

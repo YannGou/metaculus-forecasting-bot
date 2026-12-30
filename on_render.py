@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -100,6 +101,15 @@ def read(name: str) -> str:
         return ""
 
 
+def attempt(program, mode: str) -> int:
+    """The exit code of the bot. A crash is a failure like another: told once a day, not at every run."""
+    try:
+        return program(["bot.py", mode])
+    except Exception:
+        traceback.print_exc()
+        return 1
+
+
 def main(memory: Memory | None = None, program=bot.main, now: float | None = None) -> int:
     memory = memory or Memory(os.environ.get("MEMORY_URL", "").strip())
     mode = os.environ.get("BOT_MODE", "").strip().lower() or "off"
@@ -118,18 +128,18 @@ def main(memory: Memory | None = None, program=bot.main, now: float | None = Non
 
     if mode == "run":
         os.environ["BOT_STATE"] = past.get("state", "")
-        past["failures"] = past.get("failures", 0) + 1 if program(["bot.py", "run"]) else 0
-        past["state"] = read(bot.STATE_FILE)
+        past["failures"] = past.get("failures", 0) + 1 if attempt(program, "run") else 0
+        past["state"] = read(bot.STATE_FILE) or past.get("state", "")
         problems += [line.removeprefix("- ") for line in read(bot.ALERT_FILE).splitlines() if line.strip()]
         if past["failures"] >= FAILURES_IN_A_ROW:
             problems.append("several runs in a row have failed")
     elif mode == "check":
-        if program(["bot.py", "check"]):
+        if attempt(program, "check"):
             problems.append("the check found a problem")
     elif mode == "test":                   # it is paid: without memory, the timer could start it for ever
         if problems or not memory.first_today("test"):
             print("The test is not started: it needs the memory, and runs once a day at most.")
-        elif program(["bot.py", "test"]):
+        elif attempt(program, "test"):
             problems.append("the test found a problem")
     else:
         problems.append(f"BOT_MODE must be one of: {', '.join(MODES)}")
