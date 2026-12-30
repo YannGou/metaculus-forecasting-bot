@@ -1,0 +1,97 @@
+# One check of the tournaments, then a pause, then the next run starts by itself.
+#
+# GitHub's own timer ("schedule") has been running only a few times a day for many accounts since
+# 2026, while questions stay open three hours. So each run starts the next one. The pause costs no
+# machine time: it is the wait timer of the "pause" environment (Settings > Environments, 12 minutes).
+#
+# To stop the bot: set the repository variable BOT_ON to "no". To start it: set it to "yes", then
+# run this workflow once from the Actions tab.
+name: Forecast
+
+on:
+  workflow_dispatch:
+    inputs:
+      state:
+        description: Left empty by hand; filled in by the previous run
+        required: false
+        default: ""
+
+concurrency:
+  group: forecast
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  forecast:
+    if: vars.BOT_ON == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      ended: ${{ steps.end.outputs.ended }}
+      state: ${{ steps.end.outputs.state }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Forecast the open questions
+        run: python3 -B bot.py run
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          BOT_STATE: ${{ inputs.state }}
+      - name: Note the time and what the next run must know
+        id: end
+        if: always()
+        run: |
+          echo "ended=$(date +%s)" >> "$GITHUB_OUTPUT"
+          if [ -s state.json ]; then echo "state=$(head -n 1 state.json)" >> "$GITHUB_OUTPUT"; fi
+      - name: Tell the owner if something needs attention
+        if: always()
+        run: bash .github/alert.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  next:
+    needs: forecast
+    # Also after a failed run, but not when the bot is switched off or the run is cancelled.
+    if: ${{ !cancelled() && needs.forecast.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    environment: pause
+    permissions:
+      actions: write
+    steps:
+      - name: Start the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ENDED: ${{ needs.forecast.outputs.ended }}
+          STATE: ${{ needs.forecast.outputs.state || inputs.state }}
+        run: |
+          if [ "$(date -u +%Y%m%d)" -ge 20270504 ]; then
+            echo "The season is over: the bot stops here."
+            exit 0
+          fi
+          # Without the wait timer the runs would follow each other without a break: wait here instead.
+          now=$(date +%s)
+          waited=$(( now - ${ENDED:-0} ))
+          if [ "$waited" -lt 600 ]; then
+            echo "::warning::The wait timer of the 'pause' environment is not set (see README)."
+            sleep $(( 600 - waited ))
+          fi
+          # Insist: one GitHub error here would break the chain. Leave only when the next run is visible.
+          for try in $(seq 1 45); do
+            gh workflow run forecast.yml --ref "$GITHUB_REF_NAME" -f state="$STATE" || true
+            sleep "${PAUSE:-20}"
+            others=$(gh run list --workflow forecast.yml --limit 20 --json databaseId,status \
+              --jq "[.[] | select(.status != \"completed\" and .databaseId != $GITHUB_RUN_ID)] | length") || others=0
+            if [ "${others:-0}" -ge 1 ]; then echo "The next run is waiting."; exit 0; fi
+            sleep "${PAUSE:-40}"
+          done
+          echo "::error::GitHub did not accept the next run."
+          exit 1

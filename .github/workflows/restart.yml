@@ -1,0 +1,47 @@
+# Safety net: if the chain of runs of "Forecast" stops or gets stuck, start it again.
+# It fails, and GitHub then e-mails the owner, when the last five runs of "Forecast" all failed.
+#
+# It has its own file because GitHub disables workflows that have a schedule after 60 days without
+# any commit in a public repository; "Forecast" itself must never be disabled that way.
+name: Restart
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  restart:
+    if: vars.BOT_ON == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Start the bot if no run is going or waiting
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ "$(date -u +%Y%m%d)" -ge 20270504 ]; then exit 0; fi
+          gh run list --workflow forecast.yml --limit 30 \
+            --json databaseId,status,conclusion,createdAt > runs.json
+          # A normal run lasts less than three hours and a half, pause included.
+          stuck='.status != "completed" and (now - (.createdAt | fromdateiso8601)) > 14400'
+          for id in $(jq -r ".[] | select($stuck) | .databaseId" runs.json); do
+            echo "::warning::Run $id is stuck: cancelling it."
+            gh run cancel "$id" || true
+            gh api -X POST "repos/$GH_REPO/actions/runs/$id/force-cancel" > /dev/null || true
+          done
+          alive=$(jq "[.[] | select(.status != \"completed\") | select($stuck | not)] | length" runs.json)
+          echo "Runs going or waiting: $alive"
+          if [ "$alive" = "0" ]; then
+            gh workflow run forecast.yml --ref "$GITHUB_REF_NAME"
+          fi
+          bad=$(jq '[.[] | select(.status == "completed" and .conclusion != "skipped")][:5]
+            | length == 5 and all(.conclusion != "success")' runs.json)
+          if [ "$bad" = "true" ]; then
+            echo "::error::The last five runs of Forecast all failed: open one to see why."
+            exit 1
+          fi

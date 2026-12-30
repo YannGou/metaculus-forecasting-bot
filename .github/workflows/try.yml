@@ -1,0 +1,53 @@
+# Started by hand, to verify the setup.
+#   check  verifies the two keys and spends nothing
+#   test   forecasts one question of each type in the unscored testing area (about $0.70 in all)
+#   alarm  opens a test issue, to verify that GitHub's e-mail reaches you; close the issue afterwards
+name: Try
+
+on:
+  workflow_dispatch:
+    inputs:
+      what:
+        description: What to do
+        type: choice
+        options: [check, test, alarm]
+        default: check
+
+permissions:
+  contents: read
+
+jobs:
+  try:
+    if: inputs.what != 'alarm'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unit tests
+        run: python3 -B -m unittest discover -t . -s tests
+      - name: Run
+        run: python3 -B bot.py "$WHAT"
+        env:
+          WHAT: ${{ inputs.what }}
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+
+  alarm:
+    if: inputs.what == 'alarm'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Open a test issue
+        run: |
+          echo "- this is only a test ($(date -u +%H:%M:%S)): if you received it by e-mail, close this issue" > alert.txt
+          bash .github/alert.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
