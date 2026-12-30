@@ -1,0 +1,896 @@
+"""The whole bot against the stand-in servers."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import bot as program
+from forecaster import config
+from forecaster.llm import OpenRouter
+from forecaster.metaculus import Metaculus
+
+from .fake import Servers, World, default_answer, question
+
+POST = "/questions/bulk-forecast-comment/"
+NOON = datetime(2027, 2, 1, 11, 0, tzinfo=timezone.utc)
+SEASON = config.SEASON.slug
+ALL = [question(1), question(2, "multiple_choice"), question(3, "numeric"), question(4, "discrete")]
+
+
+def no_web(url, *_):
+    raise OSError("no web in tests")
+
+
+class Case(unittest.TestCase):
+    def start(self, posts=None, now=NOON, token="good-token", key="good-key", **world):
+        posts = posts if posts is not None else {SEASON: json.loads(json.dumps(ALL))}
+        for slug in (SEASON, "minibench", config.TEST_AREA):
+            posts.setdefault(slug, [])      # the three exist on the server
+        self.world = World(posts)
+        for name, value in world.items():
+            setattr(self.world, name, value)
+        self.servers = Servers(self.world)
+        self.addCleanup(self.servers.close)
+        self.bot = program.Bot(Metaculus(token, self.servers.metaculus, spacing=0, pause=0.002),
+                               OpenRouter(key, self.servers.openrouter, pause=0.01),
+                               clock=lambda: now, reader=no_web)
+        self.out = io.StringIO()
+
+    def go(self, mode="run"):
+        """The mode alone: a problem that stops it is raised."""
+        with contextlib.redirect_stdout(self.out):
+            getattr(self.bot, mode)()
+        return self.out.getvalue()
+
+    def whole(self, mode="run"):
+        """The program as the workflow starts it: (exit code, log, alert file, state file)."""
+        here = os.getcwd()
+        with tempfile.TemporaryDirectory() as folder:
+            os.chdir(folder)
+            try:
+                with contextlib.redirect_stdout(self.out):
+                    code = program.main(["bot.py", mode], self.bot)
+                files = [Path(f).read_text() if os.path.exists(f) else "" for f in ("alert.txt", "state.json")]
+            finally:
+                os.chdir(here)
+        return code, self.out.getvalue(), *files
+
+    def again(self):
+        """The next run: a new program that knows only what the last one wrote."""
+        return program.Bot(self.bot.metaculus, self.bot.llm, clock=self.bot.clock, reader=no_web,
+                           state=program.State(self.bot.state.text()))
+
+    def posted(self):
+        return sorted(p for p, _ in self.world.forecasts)
+
+
+class Normal(Case):
+    def test_every_type_is_forecast_once_with_a_private_comment(self):
+        self.start()
+        log = self.go()
+        self.assertEqual(self.posted(), [9001, 9002, 9003, 9004], log)
+        self.assertEqual(sorted(c["on_post"] for c in self.world.comments), [9001, 9002, 9003, 9004])
+        self.assertTrue(all(c["is_private"] and c["included_forecast"] for c in self.world.comments))
+        self.assertTrue(all(c["text"].startswith("**Forecast: ") for c in self.world.comments))
+        self.assertEqual((self.bot.posted, self.bot.failed, self.bot.alerts), (4, 0, []))
+
+    def test_a_second_run_does_nothing_and_costs_nothing(self):
+        self.start()
+        self.go()
+        calls = len(self.world.calls)
+        self.go()
+        self.assertEqual(len(self.world.forecasts), 4)
+        self.assertEqual(len(self.world.calls), calls)
+
+    def test_the_log_is_public_and_shows_no_forecast(self):
+        self.start({SEASON: [question(1)]})
+        log = self.go()
+        for secret in ("30%", "30.0%", "0.3", "good-key", "good-token", "Reasoning", "Fact one"):
+            self.assertNotIn(secret, log.replace("$0.0", ""))
+
+    def test_forecast_values(self):
+        self.start()
+        self.go()
+        sent = {p: f for p, f in self.world.forecasts}
+        self.assertAlmostEqual(sent[9001]["probability_yes"], 0.30)
+        self.assertAlmostEqual(sent[9002]["probability_yes_per_category"]["Red"], 0.70, delta=0.02)
+        cdf = sent[9003]["continuous_cdf"]
+        self.assertAlmostEqual(cdf[70], 0.5, delta=0.01)        # 35 on a 0-100 range of 200 steps
+        discrete = sent[9004]["continuous_cdf"]
+        self.assertAlmostEqual(discrete[4] - discrete[3], 0.40, delta=0.02)   # the value 3
+        self.assertAlmostEqual(1 - discrete[-1], 0.05, delta=0.01)
+
+    def test_weights(self):
+        def answer(body):
+            text = default_answer(body)
+            strong = "helium" in body["model"]
+            return text.replace('"probability_percent": 30', f'"probability_percent": {50 if strong else 20}')
+        self.start({SEASON: [question(1)]}, answer=answer)
+        self.go()
+        self.assertAlmostEqual(self.world.forecasts[0][1]["probability_yes"], 0.40)
+
+    def test_already_forecast_questions_are_left_alone(self):
+        self.start({SEASON: [question(1, my_forecasts={"latest": {"forecast_values": [0.4, 0.6]}})]})
+        self.go()
+        self.assertEqual((self.world.forecasts, self.world.calls), ([], []))
+
+    def test_groups_dates_and_notebooks_are_ignored(self):
+        self.start({SEASON: [{"id": 1, "group_of_questions": {"questions": []}}, {"id": 2, "notebook": {}},
+                             question(3, "date"), question(1)]})
+        self.go()
+        self.assertEqual(self.posted(), [9001])
+
+    def test_more_than_one_page_of_questions(self):
+        self.start({SEASON: [question(i) for i in range(1, 104)]}, cost=0.0)
+        self.assertEqual(len(self.bot.metaculus.posts([SEASON], "open")), 103)
+
+    def test_most_urgent_first(self):
+        late = question(1)
+        soon = question(2, scheduled_close_time="2027-02-01T11:40:00Z")
+        self.start({SEASON: [late, soon]})
+        config_before = config.QUESTIONS_AT_ONCE
+        config.QUESTIONS_AT_ONCE = 1
+        try:
+            self.go()
+        finally:
+            config.QUESTIONS_AT_ONCE = config_before
+        self.assertEqual([p for p, _ in self.world.forecasts], [9002, 9001])
+
+
+class Tournaments(Case):
+    def both(self, now):
+        self.start({SEASON: [question(1, scheduled_close_time=None, spot_scoring_time=None)],
+                    "minibench": [question(2, scheduled_close_time=None, spot_scoring_time=None)]}, now=now)
+        self.go()
+        return self.posted()
+
+    def test_calendar(self):
+        self.assertEqual(self.both(datetime(2027, 1, 10, 12, tzinfo=timezone.utc)), [])
+        self.assertEqual(self.both(datetime(2027, 1, 12, tzinfo=timezone.utc)), [9002])
+        self.assertEqual(self.both(datetime(2027, 1, 24, 12, tzinfo=timezone.utc)), [9001, 9002])
+        self.assertEqual(self.both(datetime(2027, 1, 25, 1, tzinfo=timezone.utc)), [9001])
+        self.assertEqual(self.both(datetime(2027, 5, 4, tzinfo=timezone.utc)), [])
+
+
+class Money(Case):
+    def refuse(self, words, **key):
+        self.start()
+        self.world.key.update(key)
+        with self.assertRaisesRegex(program.Setup, words):
+            self.go()
+        self.assertEqual((self.world.calls, self.world.forecasts), ([], []))
+
+    def test_key_without_limit(self):
+        self.refuse("no spending limit", limit=None, limit_remaining=None)
+
+    def test_key_with_a_limit_that_resets(self):
+        self.refuse("resets", limit_reset="monthly")
+
+    def test_key_with_too_high_a_limit(self):
+        self.refuse("more than", limit=500, limit_remaining=500)
+
+    def test_wrong_key(self):
+        self.start(key="bad-key")
+        with self.assertRaisesRegex(program.Setup, "OPENROUTER_API_KEY"):
+            self.go()
+
+    def test_empty_key_alerts(self):
+        self.start()
+        self.world.key.update(limit_remaining=0.01, usage=49.99)
+        self.go()
+        self.assertEqual(self.world.calls, [])
+        self.assertIn("budget", self.bot.alerts[0])
+
+    def test_credit_runs_out_in_the_middle(self):
+        self.start({SEASON: [question(1)]})
+        self.world.trouble = lambda s, m, path, b, n: (
+            (402, {"error": {"code": 402, "message": "Insufficient credits"}}) if "chat" in path else None)
+        self.whole()
+        self.assertEqual(self.world.forecasts, [])
+        self.assertIn("refuses to pay", self.bot.alerts[0])
+        self.assertEqual(self.world.count["or POST /chat/completions"], 1)       # stops at once
+
+    def test_credit_runs_out_during_the_forecasts(self):
+        self.start({SEASON: [question(1)]})
+        self.world.trouble = lambda s, m, path, b, n: (
+            (403, {"error": {"code": 403, "message": "Key limit exceeded",
+                             "metadata": {"limit_source": "openrouter_key_limit"}}})
+            if "chat" in path and b.get("tools") else None)
+        self.whole()
+        self.assertEqual(self.world.forecasts, [])
+        self.assertIn("refuses to pay", self.bot.alerts[0])
+        self.assertEqual(len(self.world.calls), 1)               # only the keywords were paid
+
+    def test_too_many_requests_in_flight_is_not_an_empty_purse(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and count <= 2:
+                return 402, {"error": {"code": 402, "message": "in flight", "metadata": {
+                    "limit_source": "openrouter_in_flight_budget"}}}, headers
+        for headers in ({"Retry-After": "0.05"}, {}):
+            self.start({SEASON: [question(1)]}, trouble=trouble)
+            self.go()
+            self.assertEqual((len(self.world.forecasts), self.bot.alerts), (1, []))
+
+    def test_the_tier_follows_the_money(self):
+        # the same tiers at the start of the season and near its end
+        far = dict(scheduled_close_time=None, spot_scoring_time=None)
+        for month, left, tier, models in ((2, 38.0, "economy", "2/2"), (2, 15.0, "minimal", "2/2"),
+                                          (3, 40.0, "full", "3/3"), (4, 4.0, "minimal", "2/2")):
+            self.start({SEASON: [question(1, **far)]}, now=datetime(2027, month, 15, 11, tzinfo=timezone.utc))
+            self.world.key.update(limit_remaining=left, usage=50 - left)
+            self.assertIn(f"| {tier} | {models} models", self.go())
+
+    def test_ceiling_of_one_question(self):
+        self.start({SEASON: [question(1)]}, cost=0.46)
+        self.go()
+        # once 45 cents are gone: no research, but one plain call still saves the question
+        self.assertEqual([bool(c.get("tools")) for c in self.world.calls], [False, False])
+        self.assertEqual(len(self.world.forecasts), 1)
+
+    def test_failed_calls_count_too(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and body.get("tools"):
+                return 200, {"model": body["model"], "usage": {"cost": 0.12}, "choices": [
+                    {"finish_reason": "length", "message": {"content": ""}}]}
+        self.start({SEASON: [question(1)]}, trouble=trouble)
+        log = self.go()
+        self.assertEqual(self.world.count["or POST /chat/completions"], 4)   # keywords, 2 members, last resort
+        self.assertIn("$0.260", log)
+        self.assertEqual(len(self.world.forecasts), 1)
+
+    def test_the_last_practice_money_is_used_without_a_false_alert(self):
+        january = datetime(2027, 1, 20, 11, tzinfo=timezone.utc)
+        start = (january - timedelta(hours=1)).isoformat()
+        dates = dict(open_time=start, scheduled_close_time=(january + timedelta(hours=2)).isoformat(),
+                     spot_scoring_time=None)
+        self.start({"minibench": [question(i, **dates) for i in range(1, 6)]}, now=january, cost=0.03)
+        self.world.key.update(limit_remaining=44.30, usage=5.70)
+        self.go()
+        self.assertEqual(len(self.world.forecasts), 4)         # four times 7 cents, not five
+        left = next(p for p in self.world.posts["minibench"] if p["id"] not in self.posted())
+        left["question"]["status"] = "closed"
+        self.bot = self.again()
+        self.bot.clock = lambda: january + timedelta(hours=3)
+        self.go()
+        self.assertEqual(self.bot.alerts, [])
+
+    def test_an_answer_cut_by_the_network_is_paid_and_counted(self):
+        """The price arrives with the end of the answer: without it, count a likely amount."""
+        def cut():
+            yield b": OPENROUTER PROCESSING\n\n"
+            raise ConnectionResetError
+
+        def trouble(service, method, path, body, count):
+            if "chat" in path and '"queries"' not in body["messages"][0]["content"]:
+                bought.append((body["model"], bool(body.get("tools"))))
+                return 200, cut
+        bought: list = []
+        self.start({SEASON: [question(1)]}, trouble=trouble)
+        log = self.go()
+        self.assertEqual(bought.count(("google/gemini-helium", True)), 2)      # once more, then no more
+        self.assertEqual(sum(tools for _, tools in bought), 4)                 # and no substitute
+        self.assertIn("Money:", log)
+        for _ in range(3):
+            self.bot = self.again()
+            self.go()
+        self.assertEqual(sum(tools for _, tools in bought), 8)                 # two runs, not four
+        self.assertEqual(self.bot.state.tries, {"9001": 2})
+
+    def test_giving_up_a_question_raises_an_alert(self):
+        self.start({SEASON: [question(1)]}, answer=lambda b: "nothing useful")
+        self.go()
+        self.assertEqual(self.bot.alerts, [])
+        self.bot = self.again()
+        self.go()
+        self.assertIn("given up", self.bot.alerts[0])
+
+    def test_a_hang_that_costs_nothing_does_not_condemn_the_question(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path:
+                time.sleep(0.5)
+        self.start({SEASON: [question(1)]}, trouble=trouble)
+        before = config.MODEL_CALL_SECONDS, config.FLEX_SECONDS
+        config.MODEL_CALL_SECONDS = config.FLEX_SECONDS = 1.0
+        self.bot.llm._silence = 0.2
+        try:
+            for _ in range(3):
+                self.go()
+                self.assertEqual(self.bot.state.tries, {})
+                self.bot = self.again()
+        finally:
+            config.MODEL_CALL_SECONDS, config.FLEX_SECONDS = before
+
+    def test_practice_has_its_own_ceiling(self):
+        january = datetime(2027, 1, 24, 11, tzinfo=timezone.utc)
+        free = dict(scheduled_close_time=None, spot_scoring_time=None)
+        self.start({SEASON: [question(1, **free)], "minibench": [question(2, **free)]}, now=january)
+        self.world.key.update(limit_remaining=43.99, usage=6.01)
+        self.go()
+        self.assertEqual(self.posted(), [9001])
+        self.assertEqual(self.bot.alerts, [])
+
+
+class Trouble(Case):
+    def one(self, trouble=None, now=NOON, kind="binary", **world):
+        self.start({SEASON: [question(1, kind)]}, now=now, **world)
+        if trouble:
+            self.world.trouble = trouble
+        return self.go()
+
+    def test_passing_errors_are_retried(self):
+        def trouble(service, method, path, body, count):
+            if count == 1:
+                return 503, {"error": {"code": 503, "message": "busy"}}
+        self.one(trouble)
+        self.assertEqual((len(self.world.forecasts), len(self.world.comments)), (1, 1))
+
+    def test_error_inside_a_200_reply(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "helium" in body["model"]:
+                return 200, {"error": {"code": 502, "message": "provider failed"}}
+        log = self.one(trouble)
+        self.assertEqual(len(self.world.forecasts), 1)
+        self.assertIn("2/2 models: gemini-4-hydrogen", log)
+        self.assertIn("note: gemini-helium: 502", log)         # a substitution leaves a trace
+
+    def test_half_price_service_first_then_the_normal_one(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and body.get("service_tier") == "flex":
+                return 429, {"error": {"code": 429, "message": "no capacity"}}
+        self.one(trouble)
+        helium = [c for c in self.world.calls if "helium" in c["model"]]
+        self.assertEqual([c.get("service_tier") for c in helium], [None])
+        self.assertIn("note: gemini-helium (half price): 429", self.out.getvalue())
+        self.assertAlmostEqual(self.world.forecasts[0][1]["probability_yes"], 0.30)
+
+    def test_answer_cut_in_the_middle_is_asked_again(self):
+        cut = []
+
+        def trouble(service, method, path, body, count):
+            if "chat" in path and body.get("tools") and "kimi" in body["model"] and not cut:
+                cut.append(1)
+                return 200, {"cut": True, "model": body["model"], "choices": [
+                    {"finish_reason": None, "message": {"content": '{"probability_percent": 97}'}}]}
+        self.one(trouble)
+        self.assertEqual(len(cut), 1)
+        self.assertAlmostEqual(self.world.forecasts[0][1]["probability_yes"], 0.30)
+
+    def test_an_answer_that_ends_with_the_connection_is_kept(self):
+        """No line after [DONE], or no [DONE] at all: the answer is complete all the same."""
+        text = json.dumps({"probability_percent": 30})
+        for end in (b"data: [DONE]", b"data: [DONE]\n", b"data: {}"):
+            whole = (b"data: " + json.dumps({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}],
+                                             "usage": {"cost": 0.01}}).encode() + b"\n\n" + end)
+            self.one(lambda s, m, path, b, n: (200, whole, {"X-Test": "1"}) if "chat" in path and b.get("tools")
+                     else None)
+            self.assertEqual(self.world.count["or POST /chat/completions"], 3, end)    # keywords, two members
+            self.assertEqual(len(self.world.forecasts), 1)
+
+    def test_an_answer_finished_before_the_line_breaks_is_kept(self):
+        def broken():
+            yield b"data: " + json.dumps({"choices": [{"delta": {"content": '{"probability_percent": 30}'},
+                                                       "finish_reason": "stop"}],
+                                          "usage": {"cost": 0.09}}).encode() + b"\n\n"
+            time.sleep(0.05)
+            raise ConnectionResetError
+        log = self.one(lambda s, m, path, b, n: (200, broken) if "chat" in path and b.get("tools") else None)
+        self.assertEqual(self.world.count["or POST /chat/completions"], 3)
+        self.assertIn("$0.190", log)
+
+    def test_an_error_after_the_start_is_bought_again_once(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and body.get("tools") and "kimi" in body["model"]:
+                bought.append(1)
+                return 200, {"model": body["model"], "choices": [], "error": {"code": 502, "message": "lost"}}
+        bought: list[int] = []
+        self.one(trouble)
+        self.assertEqual((len(bought), len(self.world.forecasts)), (2, 1))
+
+    def test_error_inside_the_choice(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "helium" in body["model"]:
+                return 200, {"choices": [{"finish_reason": "error", "error": {"code": 502, "message": "cut"},
+                                          "message": {"content": '{"probability_percent": 99}'}}]}
+        self.one(trouble)
+        self.assertAlmostEqual(self.world.forecasts[0][1]["probability_yes"], 0.30)
+
+    def test_empty_answers_do_not_count(self):
+        self.one(answer=lambda b: "" if "helium" in b["model"] else default_answer(b))
+        self.assertAlmostEqual(self.world.forecasts[0][1]["probability_yes"], 0.30)
+
+    def test_no_model_answers(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path:
+                return 500, {}
+        self.one(trouble)
+        self.assertEqual((self.world.forecasts, self.bot.failed, self.bot.alerts), ([], 1, []))
+
+    def test_failure_near_the_deadline_alerts(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path:
+                return 500, {}
+        self.one(trouble, now=NOON + timedelta(minutes=90))
+        self.assertIn("without a forecast", self.bot.alerts[0])
+
+    def test_failed_search_still_gives_a_forecast(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and body.get("tools"):
+                return 500, {}
+        log = self.one(trouble)
+        self.assertEqual(len(self.world.forecasts), 1)
+        self.assertIn("1/2 models", log)                       # the last resort, without any tool
+
+    def test_little_time_left_skips_the_research(self):
+        self.one(now=NOON + timedelta(minutes=112))
+        self.assertEqual(len(self.world.forecasts), 1)
+        self.assertFalse(any(c.get("tools") for c in self.world.calls))
+
+    def test_too_late_does_nothing(self):
+        self.one(now=NOON + timedelta(minutes=119, seconds=30))
+        self.assertEqual((self.world.forecasts, self.world.calls, self.bot.failed), ([], [], 0))
+
+    def test_unreadable_answer_is_repaired(self):
+        def answer(body):
+            if "helium" in body["model"]:
+                return "I think the chance is about 80 percent."
+            if "Copy the final forecast" in body["messages"][-1]["content"]:
+                return '{"probability_percent": 80}'
+            return default_answer(body)
+        self.one(answer=answer)
+        self.assertAlmostEqual(self.world.forecasts[0][1]["probability_yes"], (2 * 0.80 + 0.30) / 3, places=4)
+
+    def test_unusable_answers_do_not_leak_in_the_log(self):
+        for text in ('{"probability_percent": 4321}', '{"probability_percent": "abc4321"}', "4321 percent"):
+            log = self.one(answer=lambda b, t=text: t)
+            self.assertEqual((self.world.forecasts, self.bot.failed), ([], 1))
+            self.assertNotIn("4321", log)
+
+    def test_lost_reply_does_not_send_the_forecast_twice(self):
+        def trouble(service, method, path, body, count):
+            if path == POST and count == 1:
+                return lambda real: (504, b"gateway timeout")      # saved, but the reply is lost
+        self.one(trouble)
+        self.assertEqual((len(self.world.forecasts), len(self.world.comments)), (1, 1))
+
+    def test_real_failure_is_sent_again(self):
+        def trouble(service, method, path, body, count):
+            if path == POST and count == 1:
+                return 502, b"bad gateway"
+        self.one(trouble)
+        self.assertEqual((len(self.world.forecasts), len(self.world.comments)), (1, 1))
+
+    def test_refused_forecast_is_not_bought_again(self):
+        def trouble(service, method, path, body, count):
+            if path == POST:
+                return 400, ["the options 0.123, 0.877 do not add up"]
+        log = self.one(trouble)
+        self.assertEqual(self.world.count["mc POST " + POST], 2)     # full comment, then one line
+        self.assertIn("refused a forecast", self.bot.alerts[0])
+        self.assertNotIn("0.123", log)                               # Metaculus quotes the forecast back
+        paid = len(self.world.calls)
+        self.bot = self.again()
+        self.assertIn("skipped: it already failed", self.go())
+        self.assertEqual(len(self.world.calls), paid)
+
+    def test_unusable_answers_are_paid_twice_at_most(self):
+        self.one(answer=lambda b: "nothing useful")
+        for _ in range(4):
+            self.bot = self.again()
+            self.go()
+        self.assertEqual(sum(c["model"] == config.LAST_RESORT and not c.get("tools")
+                             for c in self.world.calls), 2)
+
+    def test_free_failures_are_tried_again_at_every_run(self):
+        self.one(lambda s, m, path, b, n: (500, {}) if "chat" in path else None)
+        for _ in range(config.PAID_TRIES + 1):
+            self.bot = self.again()
+            self.go()
+        self.bot = self.again()
+        self.world.trouble = lambda *a: None
+        self.go()
+        self.assertEqual(len(self.world.forecasts), 1)
+
+    def test_a_refused_long_comment_is_replaced_by_one_line(self):
+        def trouble(service, method, path, body, count):
+            if path == POST and len(body["comments"][0]["text"]) > 100:
+                return 400, ["bad characters in the comment"]
+        self.one(trouble)
+        self.assertEqual([c["text"] for c in self.world.comments], ["**Forecast: 30.0% Yes**"])
+        self.assertEqual(self.bot.alerts, [])
+
+    def test_a_refused_account_stops_the_spending(self):
+        self.start({SEASON: [question(i) for i in range(1, 21)]}, trouble=lambda s, m, path, b, n: (
+            (403, {"detail": "You do not have permission"}) if path == POST else None))
+        self.go()
+        self.assertLess(self.world.count["mc POST " + POST], 11)
+        self.assertIn("refused a forecast", self.bot.alerts[0])
+
+    def test_closed_in_the_meantime(self):
+        def answer(body):
+            self.world.posts[SEASON][0]["question"]["status"] = "closed"
+            return default_answer(body)
+        self.one(answer=answer)
+        self.assertEqual((self.world.forecasts, self.bot.failed, self.bot.alerts), ([], 1, []))
+
+    def test_metaculus_down_when_the_forecast_is_ready(self):
+        down = []
+
+        def trouble(service, method, path, body, count):
+            if (path == POST or path == "/posts/9001/") and len(down) < 9:
+                down.append(1)
+                return 503, {"detail": "maintenance"}
+        self.one(trouble)
+        self.assertEqual((len(self.world.forecasts), len(self.world.comments)), (1, 1))
+        self.assertEqual(len(self.world.calls), 3)
+
+    def test_the_forecast_is_posted_even_if_the_question_cannot_be_read_again(self):
+        self.one(lambda s, m, path, b, n: (503, {}) if path == "/posts/9001/" else None)
+        self.assertEqual(len(self.world.forecasts), 1)
+
+    def test_one_tournament_does_not_stop_the_other(self):
+        def trouble(service, method, path, body, count):
+            if path == "/posts/" and count == 1:
+                return 400, {"detail": "no"}
+        self.start({SEASON: [question(1)], "minibench": [question(2)]}, trouble=trouble,
+                   now=datetime(2027, 1, 24, 11, tzinfo=timezone.utc))
+        self.go()
+        self.assertEqual((self.posted(), self.bot.failed), ([9002], 1))
+
+    def test_a_reply_cut_in_the_middle(self):
+        """The connection dies after the headers, on reading and on posting."""
+        def trouble(service, method, path, body, count):
+            if service == "mc" and count == 1:
+                return lambda real: (*real, {"Content-Length": "999999"})
+        self.one(trouble)
+        self.assertEqual((len(self.world.forecasts), len(self.world.comments)), (1, 1))
+        self.assertEqual((self.bot.failed, self.bot.alerts), (0, []))
+
+    def test_a_damaged_error_page_from_the_models(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "helium" in body["model"]:
+                return 502, b"<html>", {"Content-Length": "5000"}
+        log = self.one(trouble)
+        self.assertIn("gemini-4-hydrogen", log)
+        self.assertEqual(len(self.world.forecasts), 1)
+
+    def test_an_unknown_shape_of_the_usage_does_not_lose_the_answer(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path:
+                return lambda real: (200, {**real[1], "usage": {"cost": 0.01, "server_tool_use_details": [3]}})
+        self.one(trouble)
+        self.assertEqual(len(self.world.forecasts), 1)
+
+    def test_own_forecasts_not_visible_stops_before_paying(self):
+        def trouble(service, method, path, body, count):
+            if path == "/posts/":
+                def without(real):
+                    for post in real[1]["results"]:
+                        post["question"].pop("my_forecasts")
+                    return real
+                return without
+        self.start({SEASON: [question(1)]}, trouble=trouble)
+        code, _, alert, _ = self.whole()
+        self.assertEqual((code, self.world.calls), (1, []))
+        self.assertIn("unexpected answer", alert)
+
+    def test_a_model_refused_for_its_size_does_not_hide_the_others(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "gemini" in body["model"]:
+                return 402, {"error": {"code": 402, "message": "too large", "metadata": {
+                    "limit_source": "openrouter_in_flight_budget", "reason": "weight_exceeds_budget"}}}
+        log = self.one(trouble)
+        self.assertEqual((len(self.world.forecasts), self.bot.alerts), (1, []))
+        self.assertIn("too large for this account", log)
+
+    def test_the_key_status_survives_broken_connections(self):
+        def cut():
+            yield b"{"
+            raise ConnectionResetError
+        self.one(lambda s, m, path, b, n: (200, cut) if path == "/key" and n <= 3 else None)
+        self.assertEqual(len(self.world.forecasts), 1)
+
+    def test_the_guard_in_front_of_metaculus_is_not_metaculus(self):
+        """Its refusals pass, whether they come as a web page or as data."""
+        for reply in ((429, b"<html>too fast</html>"), (403, b"<html>blocked</html>"),
+                      (403, {"status": 403, "error_code": 1020, "cloudflare_error": True})):
+            for at in ("/users/me/", "/posts/", POST):
+                self.one(lambda s, m, path, b, n, r=reply, at=at: r if path == at and n == 1 else None)
+                self.assertEqual((len(self.world.forecasts), self.bot.alerts), (1, []), (reply, at))
+
+    def test_a_server_that_saves_late_does_not_get_two_forecasts(self):
+        def trouble(service, method, path, body, count):
+            if path == POST and count == 1:
+                late = threading.Timer(0.12, self.world.metaculus, (method, path, {}, body, "Token good-token"))
+                late.start()
+                timers.append(late)
+                return 504, b"gateway timeout"
+        timers: list[threading.Timer] = []
+        self.start({SEASON: [question(1)]}, trouble=trouble)
+        self.bot.metaculus.pause = 0.03
+        self.go()
+        timers[0].join()
+        self.assertEqual((len(self.world.forecasts), len(self.world.comments)), (1, 1))
+
+    def test_a_cited_page_that_never_ends(self):
+        self.start({SEASON: [question(1, resolution_criteria="See https://example.org/table"), question(2)]})
+        self.bot.reader = lambda url: time.sleep(2.5) if "example.org" in url else no_web(url)
+        before = config.SOURCES_SECONDS
+        config.SOURCES_SECONDS = 0.3
+        try:
+            start = time.monotonic()
+            log = self.go()
+        finally:
+            config.SOURCES_SECONDS = before
+        self.assertLess(time.monotonic() - start, 1.5)
+        self.assertEqual(len(self.world.forecasts), 2)
+        self.assertIn("cited pages: unexpected TimeoutError", log)
+
+    def test_figures_in_the_wrong_unit_are_corrected(self):
+        """The main model answers in thousands: the small model is asked to correct it."""
+        def answer(body):
+            text = default_answer(body)
+            if "percentiles" in text and "helium" in body["model"]:
+                return text.replace("35", "0.035").replace("26", "0.026").replace("46", "0.046").replace(
+                    "10,", "0.010,").replace("18", "0.018").replace("58", "0.058").replace("74", "0.074")
+            return text
+        self.start({SEASON: [question(1, "numeric")]}, answer=answer)
+        self.go()
+        middle = self.world.forecasts[0][1]["continuous_cdf"][70]
+        self.assertAlmostEqual(middle, 0.5, delta=0.05)
+
+    def test_tiny_figures_confirmed_by_the_second_reading_are_believed(self):
+        values = {"2.5": 0.01, "10": 0.02, "25": 0.03, "50": 0.04, "75": 0.05, "90": 0.06, "97.5": 0.08}
+        self.one(answer=lambda b: json.dumps({"percentiles": values, "queries": []}), kind="numeric")
+        self.assertEqual(len(self.world.forecasts), 1)
+
+    def test_the_key_status_may_fail_during_a_run(self):
+        self.one(lambda s, m, path, b, n: (500, {}) if path == "/key" and n > 1 else None)
+        self.assertEqual(len(self.world.forecasts), 1)
+
+    def test_silent_weakening_raises_an_alert(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "helium" in body["model"]:
+                return 404, {"error": {"code": 404, "message": "no such model"}}
+        self.start({SEASON: [question(i) for i in range(1, config.WEAK_QUESTIONS + 1)]}, trouble=trouble)
+        self.go()
+        self.assertEqual(len(self.world.forecasts), config.WEAK_QUESTIONS)
+        self.assertIn("main AI model", self.bot.alerts[0])
+
+    def test_no_search_at_all_raises_an_alert(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and body.get("tools"):
+                return 400, {"error": {"code": 400, "message": "unknown tool"}}
+        self.start({SEASON: [question(i) for i in range(1, config.BARE_QUESTIONS + 1)]}, trouble=trouble)
+        self.go()
+        self.assertEqual(len(self.world.forecasts), config.BARE_QUESTIONS)
+        self.assertTrue(any("web search" in a for a in self.bot.alerts))
+
+    def test_near_the_deadline_the_slow_queue_is_not_used(self):
+        self.one(now=NOON + timedelta(minutes=110))
+        self.assertFalse(any(c.get("service_tier") for c in self.world.calls))
+
+    def test_forecast_made_meanwhile_by_another_run(self):
+        def answer(body):
+            self.world.posts[SEASON][0]["question"]["my_forecasts"] = {"latest": {"forecast_values": [1, 0]}}
+            return default_answer(body)
+        self.one(answer=answer)
+        self.assertEqual((self.world.forecasts, self.world.comments), ([], []))
+
+    def test_one_broken_question_does_not_stop_the_others(self):
+        self.start({SEASON: [question(1), question(2)]})
+        real = self.bot.metaculus.question
+
+        def broken(post_id):
+            if post_id == 9001:
+                raise RuntimeError("bug")
+            return real(post_id)
+        self.bot.metaculus.question = broken
+        code, log, alert, _ = self.whole()
+        self.assertEqual((code, self.posted()), (1, [9002]))
+        self.assertIn("unexpected RuntimeError", log)
+        self.assertNotIn("bug", log)
+        self.assertIn("RuntimeError", alert)
+
+    def test_missed_question_alerts(self):
+        gone = question(1, status="closed", open_time="2027-02-01T07:00:00Z",
+                        scheduled_close_time="2027-02-01T10:00:00Z", spot_scoring_time=None)
+        self.start({SEASON: [gone]})
+        self.go()
+        self.assertIn("closed without a forecast: https://www.metaculus.com/questions/9001/", self.bot.alerts[0])
+        self.bot = self.again()
+        self.go()
+        self.assertEqual(self.bot.alerts, [])                  # told once is enough
+
+    def test_scoring_over_but_question_still_open(self):
+        self.start({SEASON: [question(1, spot_scoring_time=(NOON - timedelta(minutes=20)).isoformat())]})
+        self.go()
+        self.assertIn("closed without a forecast", self.bot.alerts[0])
+
+    def test_missed_questions_of_the_last_day_already_resolved_or_not(self):
+        for hours, status, told in ((9, "closed", 1), (20, "resolved", 1), (30, "closed", 0)):
+            end = NOON - timedelta(hours=hours)
+            gone = question(1, status=status, open_time=(end - timedelta(hours=3)).isoformat(),
+                            scheduled_close_time=end.isoformat(), spot_scoring_time=None)
+            self.start({SEASON: [gone]})
+            self.go()
+            self.assertEqual(len(self.bot.alerts), told, hours)
+
+    def test_a_question_forecast_in_time_is_not_missed(self):
+        done = question(1, status="closed", open_time="2027-02-01T07:00:00Z",
+                        scheduled_close_time="2027-02-01T10:00:00Z", spot_scoring_time=None,
+                        my_forecasts={"latest": {"forecast_values": [0.4, 0.6]}})
+        self.start({SEASON: [done]})
+        self.go()
+        self.assertEqual(self.bot.alerts, [])
+
+    def test_a_stalled_model_does_not_block_the_bot(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "helium" in body["model"]:
+                time.sleep(3)
+        before = config.FLEX_SECONDS
+        config.FLEX_SECONDS = 1.2
+        try:
+            start = time.monotonic()
+            self.one(trouble)
+        finally:
+            config.FLEX_SECONDS = before
+        self.assertLess(time.monotonic() - start, 2.9)
+        self.assertEqual(len(self.world.forecasts), 1)
+        time.sleep(1.8)                                        # let the stalled calls reach the server
+        helium = [c for c in self.world.calls if "gemini" in c["model"]]
+        self.assertEqual(len(helium), 1)                       # research cut short is not bought again
+
+
+class Modes(Case):
+    def test_check_spends_nothing(self):
+        self.start({config.TEST_AREA: json.loads(json.dumps(ALL))})
+        log = self.go("check")
+        self.assertIn("Testing area (bot-testing-area): 4 open", log)
+        self.assertEqual((self.world.calls, self.world.forecasts), ([], []))
+
+    def test_check_refuses_a_human_token(self):
+        self.start({config.TEST_AREA: []}, me={"is_bot": False})
+        with self.assertRaisesRegex(program.Setup, "human"):
+            self.go("check")
+
+    def test_check_refuses_a_secondary_bot(self):
+        self.start(me={"is_bot": True, "is_primary_bot": False})
+        with self.assertRaisesRegex(program.Setup, "primary"):
+            self.go("check")
+
+    def test_check_reads_the_two_tournaments(self):
+        self.start({"minibench": [question(7)]}, now=datetime(2027, 1, 12, tzinfo=timezone.utc))
+        self.assertIn("Practice round (minibench): 1 open", self.go("check"))
+        del self.world.posts[SEASON]
+        self.assertIn("not visible yet", self.go("check"))
+        del self.world.posts["minibench"]
+        self.assertEqual(self.whole("check")[0], 1)
+
+    def test_a_human_token_is_caught_before_paying(self):
+        self.start(me={"is_bot": False})
+        code, _, alert, _ = self.whole()
+        self.assertEqual((code, self.world.calls), (1, []))
+        self.assertIn("human", alert)
+
+    def test_a_blocked_machine_is_not_a_refused_key(self):
+        self.start(trouble=lambda s, m, path, b, n: (403, b"<html>Just a moment</html>") if s == "mc" else None)
+        code, _, alert, state = self.whole()
+        self.assertEqual((code, alert), (1, ""))
+        self.assertEqual(json.loads(state)["down"], 1)
+
+    def test_a_lasting_outage_raises_an_alert(self):
+        self.start(trouble=lambda s, m, path, b, n: (503, {}) if path == "/posts/" else None)
+        state = ""
+        for run in range(1, config.OUTAGE_RUNS + 1):
+            self.bot = program.Bot(self.bot.metaculus, self.bot.llm, clock=self.bot.clock, reader=no_web,
+                                   state=program.State(state))
+            code, _, alert, state = self.whole()
+            self.assertEqual((code, bool(alert)), (1, run >= config.OUTAGE_RUNS), run)
+
+    def test_a_refused_list_raises_an_alert_at_once(self):
+        for status, reply in ((400, {"tournaments": ["unknown"]}), (404, {}), (200, {"other": 1})):
+            self.start(trouble=lambda s, m, path, b, n, r=(status, reply): r if path == "/posts/" else None)
+            code, _, alert, _ = self.whole()
+            self.assertEqual((code, bool(alert)), (1, True), status)
+
+    def test_a_damaged_state_is_ignored(self):
+        for text in ("", "{", "[]", "3", '{"tries": 3, "told": "x", "down": null}', '{"tries": {"1": "a"}}'):
+            state = program.State(text)
+            self.assertEqual((state.tries, state.told, state.down), ({}, [], 0), text)
+
+    def test_check_refuses_a_wrong_token(self):
+        self.start({config.TEST_AREA: []}, token="wrong")
+        with self.assertRaisesRegex(program.Setup, "METACULUS_TOKEN"):
+            self.go("check")
+
+    def test_test_mode_takes_one_question_of_each_type(self):
+        self.start({config.TEST_AREA: json.loads(json.dumps(ALL)) + [question(5), question(6, "numeric")]})
+        self.go("test")
+        self.assertEqual(self.posted(), [9001, 9002, 9003, 9004])
+
+    def test_a_silence_that_starts_late_ends_at_the_deadline(self):
+        def slow():
+            for _ in range(8):
+                yield b": OPENROUTER PROCESSING\n\n"
+                time.sleep(0.2)
+            time.sleep(4)
+
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "helium" in body["model"]:
+                return 200, slow
+        self.start({SEASON: [question(1)]}, trouble=trouble)
+        before = config.FLEX_SECONDS
+        config.FLEX_SECONDS = 2.0
+        try:
+            start = time.monotonic()
+            self.go()
+        finally:
+            config.FLEX_SECONDS = before
+        self.assertLess(time.monotonic() - start, 3.2)
+        self.assertEqual(len(self.world.forecasts), 1)
+
+    def test_headers_that_arrive_late_do_not_double_the_limit(self):
+        def nothing():
+            time.sleep(4)
+            yield b""
+
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "helium" in body["model"]:
+                time.sleep(1.6)
+                return 200, nothing
+        self.start({SEASON: [question(1)]}, trouble=trouble)
+        before = config.FLEX_SECONDS
+        config.FLEX_SECONDS = 2.0
+        try:
+            start = time.monotonic()
+            self.go()
+        finally:
+            config.FLEX_SECONDS = before
+        self.assertLess(time.monotonic() - start, 3.2)
+
+    def test_a_silent_model_is_not_asked_the_same_twice(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "kimi" in body["model"]:
+                asked.append(1)
+                time.sleep(1.5)
+        asked: list[int] = []
+        self.start({SEASON: [question(1)]}, trouble=trouble)
+        self.bot.llm._silence = 1.0
+        self.go()
+        self.assertEqual((len(asked), len(self.world.forecasts)), (1, 1))
+
+    def test_test_mode_ignores_scoring_times(self):
+        old = dict(spot_scoring_time="2027-01-05T00:00:00Z", open_time="2027-01-01T00:00:00Z")
+        self.start({config.TEST_AREA: [question(1, **old), question(2, "numeric", **old)]})
+        code, log, _, _ = self.whole("test")
+        self.assertEqual((code, self.posted()), (1, [9001, 9002]))
+        self.assertIn("no open multiple choice question", log)
+
+    def test_test_mode_uses_the_full_tier_even_with_a_small_limit(self):
+        self.start({config.TEST_AREA: [question(1)]})
+        self.world.key.update(limit=10, limit_remaining=10.0)
+        self.assertIn("| full | 3/3 models", self.go("test"))
+
+    def test_test_mode_needs_a_little_money(self):
+        self.start({config.TEST_AREA: [question(1)]})
+        self.world.key.update(limit=10, limit_remaining=0.5)
+        with self.assertRaisesRegex(program.Setup, "at least"):
+            self.go("test")
+
+    def test_test_mode_can_be_repeated(self):
+        self.start({config.TEST_AREA: json.loads(json.dumps(ALL))})
+        self.go("test")
+        self.go("test")
+        self.assertEqual(len(self.world.forecasts), 8)
+
+
+if __name__ == "__main__":
+    unittest.main()
