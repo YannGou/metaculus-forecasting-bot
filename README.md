@@ -1,8 +1,8 @@
 # A forecasting bot for Metaculus FutureEval
 
 This bot forecasts every open question of the Metaculus FutureEval seasonal tournament, on its own, using
-several AI models. It runs on GitHub Actions, uses only the Python standard library, and needs two keys: a
-Metaculus bot token and an OpenRouter key.
+several AI models. It runs on GitHub Actions or on Render, uses only the Python standard library, and needs two
+keys: a Metaculus bot token and an OpenRouter key.
 
 ## How a question is forecast
 
@@ -37,12 +37,12 @@ If a model is unavailable, a substitute takes its place. If every call fails, on
   can cost a little more than that in rare cases.
 - A question that failed twice after being paid for is not tried again.
 - The practice round (MiniBench, 11 to 24 January 2027) may use $6 at most.
-- The log of each run is public. It shows the cost and the state of each question, never a forecast, a
+- The log of each run is public on GitHub. It shows the cost and the state of each question, never a forecast, a
   model's answer or a key.
 - If something needs attention (key refused, budget used up, question missed, AI model or search out of order),
-  the bot opens a GitHub issue, and GitHub sends an e-mail to the owner.
+  the owner receives an e-mail: from GitHub, where the bot opens an issue, or from Render.
 
-## Setup
+## Setup on GitHub
 
 1. Put these files in a **public** repository: the pause between two runs is free only there. The folder `.github`
    is hidden on a Mac: in the Finder, press Cmd+Shift+. to see it. It must be uploaded too, and the upload page
@@ -74,6 +74,36 @@ the only check that does not depend on GitHub Actions itself.
 **Twice during the season, around 20 February and around 10 April**, make any small commit, for example a word in this
 file. GitHub disables **Restart** in a public repository after 60 days without a commit.
 
+## Setup on Render
+
+GitHub sometimes gives no machine to Actions for hours, while questions stay open three hours. The bot can run as
+a cron job on [Render](https://render.com) instead, for about $1 a month. **Never in both places at once**: both would
+pay for the same questions. On GitHub, `BOT_ON` must then be absent or `no`.
+
+1. Create the account and add a payment card (*Billing*).
+2. Create a **Key Value** instance of the free size. A cron job keeps no file, so the little that one run tells the
+   next one is stored there. Copy its *internal* address (`redis://...`).
+3. Create a **Cron Job** from this repository, in the same region as the Key Value instance:
+
+   | Field | Value |
+   |---|---|
+   | Language | Python 3 |
+   | Build command | `python3 -B -m unittest discover -t . -s tests` |
+   | Command | `python3 -B on_render.py` |
+   | Schedule | `3,18,33,48 * * * *` |
+   | Size | the smallest |
+
+4. Give it four environment variables: `METACULUS_TOKEN`, `OPENROUTER_API_KEY` (see step 2 above for its limit),
+   `MEMORY_URL` (the address of step 2) and `BOT_MODE`.
+5. Set `BOT_MODE` to `check`, deploy, then use *Trigger Run* and read the log. Do the same with `test` (about $0.70 in
+   all, once a day at most), then with `run`. **A change of variable is applied by the next deploy only.**
+
+Render sends an e-mail when a run ends with an error. The bot uses this as its alarm: a run ends with an error only
+when there is something to tell, at most once a day for each problem, and the log of that run says what it is.
+
+**To stop the bot**, set `BOT_MODE` to `off` and deploy, or suspend the cron job. **Once a week**, look at the page
+*Runs*: the newest run must be less than an hour old. After 3 May 2027, delete the cron job: Render charges for it every month.
+
 ## Files
 
 | File | Role |
@@ -87,5 +117,6 @@ file. GitHub disables **Restart** in a public repository after 60 days without a
 | `forecaster/llm.py`, `metaculus.py`, `sources.py` | OpenRouter, Metaculus and free web sources |
 | `.github/workflows/` | `forecast` (the chain of runs), `restart` (hourly safety net), `try` (by hand: `check`, `test`, `alarm`) |
 | `.github/alert.sh` | turns a problem into a GitHub issue |
+| `on_render.py` | the bot as a cron job on Render |
 
 Tests, without any key or network: `python3 -B -m unittest discover -t . -s tests`
