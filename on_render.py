@@ -9,6 +9,7 @@ the same questions.
 Environment variables of the cron job (a change is applied by the next deploy only):
 
     BOT_MODE              off     nothing (this is the default)
+                          alarm   fail on purpose, to see whether Render's e-mail arrives
                           check   verify the two keys; spends nothing
                           test    forecast one unscored question of each type, once a day at most
                           run     forecast the open questions
@@ -18,12 +19,14 @@ Environment variables of the cron job (a change is applied by the next deploy on
 
 A cron job keeps nothing from one run to the next: what the bot must remember goes to that instance.
 Render sends an e-mail when a run ends with an error. So the exit code is 1 only when there is something
-to tell the owner, once a day at most for each problem; the log of the run says what it is.
+to tell the owner, once a day at most for each kind of problem; the log of the run says what it is. The
+modes `alarm` and `check` are started by hand: with them, anything wrong makes every run fail.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -41,7 +44,8 @@ DAY = 24 * 3600
 LIMIT_SECONDS = 90 * 60                    # the bot stops itself long before; this is for a run that hangs
 FAILURES_IN_A_ROW = 3                      # one failed run may be bad luck
 MAIL_HOUR = 8                              # UTC, for the days when nothing can be remembered
-MODES = ("off", "check", "test", "run")
+MODES = ("off", "alarm", "check", "test", "run")
+MEMORY = "the memory of the bot (Key Value instance, MEMORY_URL)"
 
 
 class Memory:
@@ -90,8 +94,16 @@ class Memory:
         self.ask("SET", "bot", json.dumps(data))
 
     def first_today(self, what: str) -> bool:
-        """True once a day at most, whatever happens afterwards."""
-        return self.ask("SET", what, "done", "NX", "EX", str(DAY)) is not None
+        """True once a day at most, whatever happens afterwards, and never without an answer."""
+        try:
+            return self.ask("SET", what, "done", "NX", "EX", str(DAY)) is not None
+        except OSError:
+            return False
+
+
+def kind(text: str) -> str:
+    """A problem without its links and numbers: ten missed questions are one problem, told once a day."""
+    return re.split(r"https?:|\d", text)[0]
 
 
 def read(name: str) -> str:
@@ -114,47 +126,63 @@ def main(memory: Memory | None = None, program=bot.main, now: float | None = Non
     memory = memory or Memory(os.environ.get("MEMORY_URL", "").strip())
     mode = os.environ.get("BOT_MODE", "").strip().lower() or "off"
     now = time.time() if now is None else now
+    today = datetime.fromtimestamp(now, timezone.utc)
+    over = today >= config.SEASON.last_day
     print(f"Mode: {mode}")
-    if mode == "off":
+    if mode == "off" and not over:
         return 0
 
-    problems = []
+    problems, reminders, idle = [], [], False
     try:
-        past = memory.load()
+        past, known = memory.load(), True
         print("Memory: it answers")
     except OSError:                        # forecasting matters more than remembering
-        past = {}
-        problems.append("the memory of the bot (Key Value instance, MEMORY_URL) does not answer")
+        past, known = {}, False
+        problems.append(f"{MEMORY} does not answer")
 
     if mode == "run":
         os.environ["BOT_STATE"] = past.get("state", "")
         past["failures"] = past.get("failures", 0) + 1 if attempt(program, "run") else 0
         past["state"] = read(bot.STATE_FILE) or past.get("state", "")
         problems += [line.removeprefix("- ") for line in read(bot.ALERT_FILE).splitlines() if line.strip()]
-        if past["failures"] >= FAILURES_IN_A_ROW:
+        if past["failures"] >= FAILURES_IN_A_ROW and not problems:
             problems.append("several runs in a row have failed")
     elif mode == "check":
         if attempt(program, "check"):
             problems.append("the check found a problem")
     elif mode == "test":                   # it is paid: without memory, the timer could start it for ever
-        if problems or not memory.first_today("test"):
+        if not memory.first_today("test"):
             print("The test is not started: it needs the memory, and runs once a day at most.")
+            idle = True
         elif attempt(program, "test"):
             problems.append("the test found a problem")
-    else:
+    elif mode == "alarm":
+        problems.append("this is only a test of the alarm")
+    elif mode != "off":
         problems.append(f"BOT_MODE must be one of: {', '.join(MODES)}")
-    if datetime.fromtimestamp(now, timezone.utc) >= config.SEASON.last_day:
-        problems.append("the season is over: delete this cron job, Render charges for it every month")
+    if mode in ("check", "test") and (idle or config.PRACTICE.first_day <= today and not over):
+        reminders.append(f"BOT_MODE is still {mode}: no question of the tournament is forecast")
+    if over:
+        reminders.append("the season is over: delete this cron job, Render charges for it every month")
 
     mailed = {text: when for text, when in past.get("mailed", {}).items() if now - when < DAY}
-    new = [text for text in problems if text not in mailed]
+    new = [text for text in problems + reminders if kind(text) not in mailed]
     try:
-        memory.save({**past, "mailed": {**mailed, **dict.fromkeys(new, now)}})
+        if not known:                      # never replace a content that could not be read
+            raise OSError
+        memory.save({**past, "mailed": {**mailed, **dict.fromkeys(map(kind, new), now)}})
     except OSError:                        # what was already mailed is not known: once a day, at a fixed time
+        if known:
+            problems.append(f"{MEMORY} cannot be written")
         hour, minute = divmod(int(now) % DAY // 60, 60)
-        new = problems if hour == MAIL_HOUR and minute < 15 else []
-    for text in problems:
+        new = problems + reminders if hour == MAIL_HOUR and minute < 15 else []
+    if mode in ("alarm", "check"):         # started by hand: a run with a problem never looks good
+        new += problems
+    for text in problems + reminders:
         print(f"{'TO THE OWNER' if text in new else 'Already told, or told later'}: {text}")
+    if problems:
+        print("After a correction: Manual Deploy > Deploy latest commit, then Trigger Run, and read the log of "
+              "that run. A problem already told does not make a run fail again on the same day.")
     return 1 if new else 0
 
 

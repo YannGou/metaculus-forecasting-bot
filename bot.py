@@ -158,6 +158,7 @@ class Bot:
             try:
                 if not self.submit(q, result, trial):
                     self.say(f"{q.url} already forecast by another run")
+                    self.alert("the same questions are paid for twice: the bot seems to run in two places")
                     return
             except (MetaculusError, ModelError) as error:
                 error.cost = result.cost
@@ -290,7 +291,10 @@ class Bot:
             self.say("No tournament at this date: nothing to do.")
             return
         self.account()
-        used = self.money()[1]
+        left, used = self.money()
+        if timedelta(days=-3) <= now - config.SEASON.first_day < timedelta(days=7) \
+                and left < budget.questions_to_come(now) * config.MINIMAL.expected_cost:
+            self.alert("the OpenRouter key cannot pay for the whole season: buy credits, then raise its limit")
         for tournament in active:
             try:
                 self.tournament(tournament, now)

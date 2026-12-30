@@ -41,6 +41,9 @@ If a model is unavailable, a substitute takes its place. If every call fails, on
   model's answer or a key.
 - If something needs attention (key refused, budget used up, question missed, AI model or search out of order),
   the owner receives an e-mail: from GitHub, where the bot opens an issue, or from Render.
+- From 22 to 31 January, the owner is also told if the money on the key cannot pay for the whole season (less than
+  $23, with the cheapest models). **Raise it by 23 January 2027**: buy the credits first, then raise the limit of the
+  *same* key ($50 at most). A new key would have to be given to the bot as well.
 
 ## Setup on GitHub
 
@@ -80,7 +83,8 @@ GitHub sometimes gives no machine to Actions for hours, while questions stay ope
 a cron job on [Render](https://render.com) instead, for about $1 a month. **Never in both places at once**: both would
 pay for the same questions. On GitHub, `BOT_ON` must then be absent or `no`.
 
-1. Create the account and add a payment card (*Billing*).
+1. Create the account and add a payment card (*Billing*). In *Integrations > Notifications*, the destination must be
+   *Email* and the level *Only failure notifications*.
 2. Create a **Key Value** instance of the free size. A cron job keeps no file, so the little that one run tells the
    next one is stored there. Copy its *internal* address (`redis://...`).
 3. Create a **Cron Job** from this repository, in the same region as the Key Value instance:
@@ -90,20 +94,42 @@ pay for the same questions. On GitHub, `BOT_ON` must then be absent or `no`.
    | Language | Python 3 |
    | Build command | `python3 -B -m unittest discover -t . -s tests` |
    | Command | `python3 -B on_render.py` |
-   | Schedule | `3,18,33,48 * * * *` |
+   | Schedule | `0 0 29 2 *` for now: a date that does not come before 2028, so that only you start the runs of step 5 |
    | Size | the smallest |
 
 4. Give it four environment variables: `METACULUS_TOKEN`, `OPENROUTER_API_KEY` (see step 2 above for its limit),
    `MEMORY_URL` (the address of step 2) and `BOT_MODE`.
-5. Set `BOT_MODE` to `check`, deploy, then use *Trigger Run* and read the log. Do the same with `test` (about $0.70 in
-   all, once a day at most), then with `run`: the bot waits by itself for the first day of the practice round. **A change
-   of variable is applied by the next deploy only.** Never use *Trigger Run* while a run is going: Render cancels that run.
+5. Give `BOT_MODE` these values, one after the other. Each time: deploy, wait until the deploy is live, use *Trigger Run*,
+   then read the log.
 
-Render sends an e-mail when a run ends with an error. The bot uses this as its alarm: a run ends with an error only
-when there is something to tell, at most once a day for each problem, and the log of that run says what it is.
+   | Value | What must happen |
+   |---|---|
+   | `alarm` | the run is marked as failed **and an e-mail arrives** (look in the spam folder too) |
+   | `check` | spends nothing; the log says that the token and the key are accepted |
+   | `test` | about $0.70 in all, once a day at most; the log shows one question of each type posted |
+   | `run` | nothing before the first day of the practice round: the bot waits for it by itself |
 
-**To stop the bot**, set `BOT_MODE` to `off` and deploy, or suspend the cron job. **Once a week**, look at the page
-*Runs*: the newest run must be less than an hour old. After 3 May 2027, delete the cron job: Render charges for it every month.
+6. Leave `BOT_MODE` on `run` and set the schedule to `3,18,33,48 * * * *`. An hour later, the page *Runs* must show
+   runs that started by themselves, and their log must begin with `Mode: run`. For another test later, put the
+   schedule of step 3 back first.
+
+**What applies a change.** A variable: *Save and deploy*, or *Manual Deploy > Deploy latest commit* if it is in an
+environment group; never *Restart service*, which keeps the old values. The code: *Manual Deploy > Deploy latest commit*
+only. Never use *Trigger Run* while a run is going: Render cancels that run.
+
+**The alarm.** Render sends an e-mail when a run ends with an error. The bot makes a run fail only when there is something
+to tell, at most once a day for each kind of problem (`alarm` and `check` fail every time), and the log of that run says
+what it is (`TO THE OWNER`). So judge a run by its log, not by its colour: later on the same day, the same problem only
+shows as `Already told`. A failed run without any line `TO THE OWNER` was cut short, by Render or by the 90-minute limit
+of the bot. There is nothing to do then: the next run takes over. Render keeps the logs for 7 days.
+
+**Once a week**, open the page *Runs*: the newest run must have started less than two hours ago. The log of the newest
+finished run must begin with `Mode: run` and hold no line with `TO THE OWNER` or `Already told`. During the season, the
+page of the bot on Metaculus must show forecasts made this week. No e-mail comes if Render stops starting the runs, so
+this is the only check of that.
+
+**To stop the bot**, set `BOT_MODE` to `off` and deploy, or suspend the cron job. After 3 May 2027, delete it: Render
+charges for it every month.
 
 ## Files
 
@@ -118,6 +144,6 @@ when there is something to tell, at most once a day for each problem, and the lo
 | `forecaster/llm.py`, `metaculus.py`, `sources.py` | OpenRouter, Metaculus and free web sources |
 | `.github/workflows/` | `forecast` (the chain of runs), `restart` (hourly safety net), `try` (by hand: `check`, `test`, `alarm`) |
 | `.github/alert.sh` | turns a problem into a GitHub issue |
-| `on_render.py` | the bot as a cron job on Render |
+| `on_render.py` | the bot as a cron job on Render: modes, memory, alarm |
 
 Tests, without any key or network: `python3 -B -m unittest discover -t . -s tests`
