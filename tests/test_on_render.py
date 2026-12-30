@@ -1,0 +1,205 @@
+"""The bot as a cron job on Render, with a small stand-in for the Key Value instance."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+import on_render
+from on_render import DAY, Memory
+
+NOON = datetime(2027, 2, 1, 12, 0, tzinfo=timezone.utc).timestamp()
+MORNING = datetime(2027, 2, 2, 8, 3, tzinfo=timezone.utc).timestamp()
+HERE = Path(on_render.__file__).resolve().parent
+
+
+class FakeKeyValue(socketserver.ThreadingTCPServer):
+    """Understands GET key, and SET key value [NX EX seconds]."""
+    allow_reuse_address = daemon_threads = True
+
+    def __init__(self) -> None:
+        self.values, self.commands, self.refuse = {}, [], 0
+        super().__init__(("127.0.0.1", 0), Answer)
+        threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return f"redis://127.0.0.1:{self.server_address[1]}"
+
+
+class Answer(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        store = self.server
+        words = []
+        for _ in range(int(self.rfile.readline()[1:])):
+            size = int(self.rfile.readline()[1:])
+            words.append(self.rfile.read(size + 2)[:-2])
+        store.commands.append(words[0].decode())
+        if store.refuse:
+            store.refuse -= 1
+            self.wfile.write(b"-LOADING the instance is starting\r\n")
+        elif words[0] == b"GET":
+            value = store.values.get(words[1])
+            self.wfile.write(b"$-1\r\n" if value is None else b"$%d\r\n%s\r\n" % (len(value), value))
+        elif b"NX" in words and words[1] in store.values:
+            self.wfile.write(b"$-1\r\n")
+        else:
+            store.values[words[1]] = words[2]
+            self.wfile.write(b"+OK\r\n")
+
+
+class Case(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = FakeKeyValue()
+        self.addCleanup(self.store.server_close)
+        self.addCleanup(self.store.shutdown)
+        self.memory = Memory(self.store.url, pause=0.01)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        self.calls: list[tuple[str, str]] = []             # (mode, state received)
+
+    def bot(self, code=0, alerts=(), state="{}"):
+        def program(argv):
+            self.calls.append((argv[1], os.environ.get("BOT_STATE", "")))
+            Path("state.json").write_text(state)
+            if alerts:
+                Path("alert.txt").write_text("".join(f"- {text}\n" for text in alerts))
+            return code
+        return program
+
+    def go(self, mode="run", now=NOON, memory=None, **bot):
+        """One run in a new folder, as on Render: (exit code, log)."""
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), \
+                mock.patch.dict(os.environ, {"BOT_MODE": mode}):
+            here = os.getcwd()
+            os.chdir(folder)
+            try:
+                code = on_render.main(memory or self.memory, self.bot(**bot), now)
+            finally:
+                os.chdir(here)
+        return code, out.getvalue()
+
+
+class TheRuns(Case):
+    def test_each_run_receives_the_state_of_the_one_before(self):
+        self.go(state='{"tries": {"7": 1}, "é": "\\n"}')
+        self.go(state="second")
+        self.go()
+        self.assertEqual([state for _, state in self.calls], ["", '{"tries": {"7": 1}, "é": "\\n"}', "second"])
+
+    def test_a_good_run_sends_no_mail(self):
+        self.assertEqual(self.go()[0], 0)
+
+    def test_a_problem_is_mailed_once_a_day(self):
+        alert = {"alerts": ["the key is refused"]}
+        codes = [self.go(now=NOON + hours * 3600, **alert)[0] for hours in (0, 0.25, 23.9, 24, 24.25)]
+        self.assertEqual(codes, [1, 0, 0, 1, 0])
+
+    def test_another_problem_is_mailed_at_once(self):
+        self.go(alerts=["the key is refused"])
+        code, log = self.go(now=NOON + 900, alerts=["the key is refused", "a question was missed"])
+        self.assertEqual(code, 1)
+        self.assertIn("TO THE OWNER: a question was missed", log)
+        self.assertNotIn("TO THE OWNER: the key is refused", log)
+
+    def test_only_several_failures_in_a_row_are_mailed(self):
+        codes = [self.go(now=NOON + i * 900, code=code)[0] for i, code in enumerate((1, 1, 0, 1, 1, 1, 1))]
+        self.assertEqual(codes, [0, 0, 0, 0, 0, 1, 0])
+
+    def test_reminds_the_owner_to_delete_the_job_after_the_season(self):
+        end = datetime(2027, 5, 3, tzinfo=timezone.utc).timestamp()
+        self.assertEqual(self.go(now=end - 900)[0], 0)
+        code, log = self.go(now=end)
+        self.assertEqual(code, 1)
+        self.assertIn("delete this cron job", log)
+
+
+class TheMemory(Case):
+    def test_a_short_absence_is_not_noticed(self):
+        self.go(state="first")
+        self.store.refuse = 2
+        code, log = self.go()
+        self.assertEqual((code, self.calls[-1]), (0, ("run", "first")))
+        self.assertIn("it answers", log)
+
+    def test_without_it_the_bot_works_and_one_mail_a_day_is_sent(self):
+        for nothing in (Memory(""), Memory("redis://127.0.0.1:1", pause=0)):
+            codes = [self.go(now=now, memory=nothing, alerts=["the key is refused"])[0]
+                     for now in (NOON, MORNING, MORNING + 900)]
+            self.assertEqual(codes, [0, 1, 0])
+        self.assertEqual([mode for mode, _ in self.calls], ["run"] * 6)
+
+    def test_a_restart_that_erases_everything_is_harmless(self):
+        self.go(state="first")
+        self.store.values.clear()
+        self.assertEqual(self.go()[0], 0)
+        self.assertEqual(self.calls[-1], ("run", ""))
+
+    def test_unreadable_content_is_ignored(self):
+        for content in (b"not json", b"[1, 2]"):
+            self.store.values[b"bot"] = content
+            self.assertEqual(self.go()[0], 0)
+
+    def test_an_answer_cut_short_is_an_error(self):
+        with mock.patch.object(on_render.socket, "create_connection") as connect:
+            answer = connect.return_value.__enter__.return_value.makefile.return_value.__enter__.return_value
+            answer.readline.return_value, answer.read.return_value = b"$10\r\n", b"abc"
+            with self.assertRaises(OSError):
+                self.memory.ask("GET", "bot")
+
+
+class TheModes(Case):
+    def test_off_does_nothing_at_all(self):
+        self.assertEqual(self.go("off")[0], 0)
+        self.assertEqual(self.go("")[0], 0)
+        self.assertEqual((self.calls, self.store.commands), ([], []))
+
+    def test_an_unknown_mode_is_told(self):
+        code, log = self.go("runn")
+        self.assertEqual((code, self.calls), (1, []))
+        self.assertIn("BOT_MODE must be one of: off, check, test, run", log)
+
+    def test_the_paid_test_is_started_once_a_day_at_most(self):
+        for i in range(4):
+            self.go("test", now=NOON + i * 900, code=1)
+        self.assertEqual([mode for mode, _ in self.calls], ["test"])
+
+    def test_the_paid_test_is_never_started_without_memory(self):
+        code, log = self.go("test", now=MORNING, memory=Memory(""))
+        self.assertEqual((code, self.calls), (1, []))
+        self.assertIn("The test is not started", log)
+
+    def test_a_check_that_fails_is_mailed(self):
+        self.assertEqual([self.go("check", code=1)[0], self.go("check")[0]], [1, 0])
+
+    def test_a_check_keeps_the_state_of_the_runs(self):
+        self.go(state="kept")
+        self.go("check")
+        self.go()
+        self.assertEqual(self.calls[-1], ("run", "kept"))
+
+    def test_the_whole_program_names_the_missing_keys(self):
+        env = {k: v for k, v in os.environ.items() if k not in ("METACULUS_TOKEN", "OPENROUTER_API_KEY")}
+        env.update(BOT_MODE=" Check ", MEMORY_URL=self.store.url, PYTHONDONTWRITEBYTECODE="1")
+        done = subprocess.run([sys.executable, str(HERE / "on_render.py")], env=env, text=True, timeout=30,
+                              capture_output=True)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("missing secret: METACULUS_TOKEN, OPENROUTER_API_KEY", done.stdout)
+        self.assertIn("TO THE OWNER: the check found a problem", done.stdout)
+        self.assertEqual(json.loads(self.store.values[b"bot"])["mailed"].keys(), {"the check found a problem"})
+
+
+if __name__ == "__main__":
+    unittest.main()
