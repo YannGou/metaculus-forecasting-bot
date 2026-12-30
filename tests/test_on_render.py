@@ -69,9 +69,11 @@ class Case(unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         self.calls: list[tuple[str, str]] = []             # (mode, state received)
 
-    def bot(self, code=0, alerts=(), state="{}"):
+    def bot(self, code=0, alerts=(), state="{}", crash=False):
         def program(argv):
             self.calls.append((argv[1], os.environ.get("BOT_STATE", "")))
+            if crash:
+                raise RuntimeError("out of order")
             Path("state.json").write_text(state)
             if alerts:
                 Path("alert.txt").write_text("".join(f"- {text}\n" for text in alerts))
@@ -117,6 +119,14 @@ class TheRuns(Case):
     def test_only_several_failures_in_a_row_are_mailed(self):
         codes = [self.go(now=NOON + i * 900, code=code)[0] for i, code in enumerate((1, 1, 0, 1, 1, 1, 1))]
         self.assertEqual(codes, [0, 0, 0, 0, 0, 1, 0])
+
+    def test_a_crash_is_a_failed_run_that_loses_nothing(self):
+        self.go(state="before")
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            codes = [self.go(now=NOON + i * 900, crash=True)[0] for i in range(1, 5)]
+        self.assertEqual(codes, [0, 0, 1, 0])
+        self.assertEqual(self.calls[-1], ("run", "before"))
+        self.assertIn("out of order", errors.getvalue())
 
     def test_reminds_the_owner_to_delete_the_job_after_the_season(self):
         end = datetime(2027, 5, 3, tzinfo=timezone.utc).timestamp()
@@ -172,9 +182,9 @@ class TheModes(Case):
         self.assertIn("BOT_MODE must be one of: off, check, test, run", log)
 
     def test_the_paid_test_is_started_once_a_day_at_most(self):
-        for i in range(4):
-            self.go("test", now=NOON + i * 900, code=1)
+        codes = [self.go("test", now=NOON + i * 900, code=1)[0] for i in range(4)]
         self.assertEqual([mode for mode, _ in self.calls], ["test"])
+        self.assertEqual(codes, [1, 0, 0, 0])              # its failure is mailed
 
     def test_the_paid_test_is_never_started_without_memory(self):
         code, log = self.go("test", now=MORNING, memory=Memory(""))
