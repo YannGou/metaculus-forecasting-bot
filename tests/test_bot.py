@@ -777,9 +777,14 @@ class Modes(Case):
             self.go("check")
 
     def test_check_reads_the_two_tournaments(self):
-        self.start({"minibench": [question(7)]}, now=datetime(2027, 1, 12, tzinfo=timezone.utc))
-        self.assertIn("Practice round (minibench): 1 open question(s) readable, "
-                      "the first closes on 01 February 2027 at 13:00 UTC", self.go("check"))
+        past = question(8, status="closed", spot_scoring_time="2027-02-01T12:00:00Z")
+        self.start({"minibench": [question(7), past, question(9, status="resolved")]},
+                   now=datetime(2027, 1, 12, tzinfo=timezone.utc))
+        log = self.go("check")
+        self.assertIn("Practice round (minibench): 1 open question(s) readable", log)
+        self.assertIn("opened 01 Feb 2027 10:00, counts until 01 Feb 2027 13:00, closes 01 Feb 2027 13:00 UTC", log)
+        self.assertIn("1 past question(s) counted for 120 minutes, open for 180", log)
+        self.assertIn("1 past question(s) counted for 180 minutes, open for 180", log)
         del self.world.posts[SEASON]
         self.assertIn("not visible yet", self.go("check"))
         del self.world.posts["minibench"]
