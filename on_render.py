@@ -6,7 +6,7 @@
 GitHub Actions does not use this file. Never let the bot run in two places at once: both would pay for
 the same questions.
 
-Environment variables of the cron job (a change is applied by the next deploy only):
+Environment variables of the cron job (*Save only* does not apply a change: see README):
 
     BOT_MODE              off     nothing (this is the default)
                           alarm   fail on purpose, to see whether Render's e-mail arrives
@@ -181,8 +181,8 @@ def main(memory: Memory | None = None, program=bot.main, now: float | None = Non
     for text in problems + reminders:
         print(f"{'TO THE OWNER' if text in new else 'Already told, or told later'}: {text}")
     if problems:
-        print("After a correction: Manual Deploy > Deploy latest commit, then Trigger Run, and read the log of "
-              "that run. A problem already told does not make a run fail again on the same day.")
+        print("After a correction: Deploys > Manual Build, then Trigger Run, and read the log of that run. "
+              "A problem already told does not make a run fail again on the same day.")
     return 1 if new else 0
 
 

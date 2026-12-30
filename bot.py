@@ -261,8 +261,10 @@ class Bot:
                     raise
                 self.say(f"{name} ({slug}): not visible yet, it starts on {start:%d %B}")
                 continue
-            readable = sum(parse_post(p) is not None for p in posts)
-            self.say(f"{name} ({slug}): {readable} open question(s) readable")
+            questions = [q for q in map(parse_post, posts) if q]
+            ends = [q.deadline for q in questions if q.deadline and start]    # no scoring in the testing area
+            self.say(f"{name} ({slug}): {len(questions)} open question(s) readable"
+                     + (f", the first closes on {min(ends):%d %B %Y at %H:%M} UTC" if ends else ""))
 
     def test(self) -> None:
         self.account()

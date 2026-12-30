@@ -99,8 +99,8 @@ pay for the same questions. On GitHub, `BOT_ON` must then be absent or `no`.
 
 4. Give it four environment variables: `METACULUS_TOKEN`, `OPENROUTER_API_KEY` (see step 2 above for its limit),
    `MEMORY_URL` (the address of step 2) and `BOT_MODE`.
-5. Give `BOT_MODE` these values, one after the other. Each time: deploy, wait until the deploy is live, use *Trigger Run*,
-   then read the log.
+5. Give `BOT_MODE` these values, one after the other. Each time: *Environment > Edit*, *Save and apply on next run*,
+   *Trigger Run*, then read the log. It can take a minute to appear, and its first line must name the right mode.
 
    | Value | What must happen |
    |---|---|
@@ -113,9 +113,9 @@ pay for the same questions. On GitHub, `BOT_ON` must then be absent or `no`.
    runs that started by themselves, and their log must begin with `Mode: run`. For another test later, put the
    schedule of step 3 back first.
 
-**What applies a change.** A variable: *Save and deploy*, or *Manual Deploy > Deploy latest commit* if it is in an
-environment group; never *Restart service*, which keeps the old values. The code: *Manual Deploy > Deploy latest commit*
-only. Never use *Trigger Run* while a run is going: Render cancels that run.
+**What applies a change.** A variable of the cron job: *Save and apply on next run*; *Save only* is not enough. The code,
+or a variable kept in an environment group: *Deploys > Manual Build*, which takes the latest commit and starts at once.
+Never use *Trigger Run* while a run is going: Render cancels that run.
 
 **The alarm.** Render sends an e-mail when a run ends with an error. The bot makes a run fail only when there is something
 to tell, at most once a day for each kind of problem (`alarm` and `check` fail every time), and the log of that run says
@@ -128,8 +128,8 @@ finished run must begin with `Mode: run` and hold no line with `TO THE OWNER` or
 page of the bot on Metaculus must show forecasts made this week. No e-mail comes if Render stops starting the runs, so
 this is the only check of that.
 
-**To stop the bot**, set `BOT_MODE` to `off` and deploy, or suspend the cron job. After 3 May 2027, delete it: Render
-charges for it every month.
+**To stop the bot**, set `BOT_MODE` to `off` (*Save and apply on next run*), or suspend the cron job. After 3 May 2027,
+delete it: Render charges for it every month.
 
 ## Files
 
