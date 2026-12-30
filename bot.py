@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import traceback
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -262,9 +263,23 @@ class Bot:
                 self.say(f"{name} ({slug}): not visible yet, it starts on {start:%d %B}")
                 continue
             questions = [q for q in map(parse_post, posts) if q]
-            ends = [q.deadline for q in questions if q.deadline and start]    # no scoring in the testing area
-            self.say(f"{name} ({slug}): {len(questions)} open question(s) readable"
-                     + (f", the first closes on {min(ends):%d %B %Y at %H:%M} UTC" if ends else ""))
+            self.say(f"{name} ({slug}): {len(questions)} open question(s) readable")
+            if start:                      # questions of the testing area are not scored
+                self.timing(slug, questions)
+
+    def timing(self, slug: str, questions: list[Question]) -> None:
+        """How long questions count after they open. The pause between two runs must be much shorter."""
+        for q in questions[:3]:
+            if q.opened and q.deadline and q.closes:
+                self.say(f"   opened {q.opened:%d %b %Y %H:%M}, counts until {q.deadline:%d %b %Y %H:%M}, "
+                         f"closes {q.closes:%d %b %Y %H:%M} UTC")
+        past = [q for status in ("closed", "resolved")
+                for q in map(parse_post, self.metaculus.posts([slug], status, most=100))
+                if q and q.opened and q.deadline and q.closes]
+        spans = Counter((round((q.deadline - q.opened).total_seconds() / 60),
+                         round((q.closes - q.opened).total_seconds() / 60)) for q in past)
+        for (counted, until), number in spans.most_common(5):
+            self.say(f"   {number} past question(s) counted for {counted} minutes, open for {until}")
 
     def test(self) -> None:
         self.account()
