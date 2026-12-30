@@ -251,7 +251,7 @@ class Money(Case):
         start = (january - timedelta(hours=1)).isoformat()
         dates = dict(open_time=start, scheduled_close_time=(january + timedelta(hours=2)).isoformat(),
                      spot_scoring_time=None)
-        self.start({"minibench": [question(i, **dates) for i in range(1, 6)]}, now=january, cost=0.03)
+        self.start({"minibench": [question(i, **dates) for i in range(1, 6)]}, now=january, cost=0.02)
         self.world.key.update(limit_remaining=44.30, usage=5.70)
         self.go()
         self.assertEqual(len(self.world.forecasts), 4)         # four times 7 cents, not five
@@ -261,6 +261,15 @@ class Money(Case):
         self.bot.clock = lambda: january + timedelta(hours=3)
         self.go()
         self.assertEqual(self.bot.alerts, [])
+
+    def test_reminds_the_owner_to_pay_for_the_season(self):
+        for month, day, left, told in ((1, 21, 9.0, 0), (1, 22, 9.0, 1), (1, 25, 15.0, 1), (1, 31, 15.0, 1),
+                                       (1, 25, 44.0, 0), (2, 1, 9.0, 0)):
+            self.start({}, now=datetime(2027, month, day, 11, tzinfo=timezone.utc))
+            self.world.key.update(limit_remaining=left, usage=1.0)
+            self.go()
+            self.assertEqual(["cannot pay for the whole season" in a for a in self.bot.alerts], [True] * told,
+                             (month, day, left))
 
     def test_an_answer_cut_by_the_network_is_paid_and_counted(self):
         """The price arrives with the end of the answer: without it, count a likely amount."""
@@ -683,6 +692,7 @@ class Trouble(Case):
             return default_answer(body)
         self.one(answer=answer)
         self.assertEqual((self.world.forecasts, self.world.comments), ([], []))
+        self.assertIn("in two places", self.bot.alerts[0])
 
     def test_one_broken_question_does_not_stop_the_others(self):
         self.start({SEASON: [question(1), question(2)]})

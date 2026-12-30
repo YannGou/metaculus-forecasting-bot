@@ -20,6 +20,8 @@ from on_render import DAY, Memory
 
 NOON = datetime(2027, 2, 1, 12, 0, tzinfo=timezone.utc).timestamp()
 MORNING = datetime(2027, 2, 2, 8, 3, tzinfo=timezone.utc).timestamp()
+BEFORE = datetime(2027, 1, 4, 12, 0, tzinfo=timezone.utc).timestamp()   # no tournament yet: time for the tests
+AFTER = datetime(2027, 5, 3, tzinfo=timezone.utc).timestamp()
 HERE = Path(on_render.__file__).resolve().parent
 
 
@@ -28,7 +30,7 @@ class FakeKeyValue(socketserver.ThreadingTCPServer):
     allow_reuse_address = daemon_threads = True
 
     def __init__(self) -> None:
-        self.values, self.commands, self.refuse = {}, [], 0
+        self.values, self.commands, self.refuse, self.full = {}, [], 0, False
         super().__init__(("127.0.0.1", 0), Answer)
         threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
 
@@ -48,6 +50,8 @@ class Answer(socketserver.StreamRequestHandler):
         if store.refuse:
             store.refuse -= 1
             self.wfile.write(b"-LOADING the instance is starting\r\n")
+        elif store.full and words[0] == b"SET":
+            self.wfile.write(b"-OOM command not allowed\r\n")
         elif words[0] == b"GET":
             value = store.values.get(words[1])
             self.wfile.write(b"$-1\r\n" if value is None else b"$%d\r\n%s\r\n" % (len(value), value))
@@ -116,9 +120,19 @@ class TheRuns(Case):
         self.assertIn("TO THE OWNER: a question was missed", log)
         self.assertNotIn("TO THE OWNER: the key is refused", log)
 
+    def test_the_same_problem_with_other_questions_is_mailed_once_a_day(self):
+        def missed(i):
+            return {"now": NOON + i * 900, "alerts": [f"closed without a forecast: https://example.org/{i}/"]}
+        self.assertEqual([self.go(**missed(i))[0] for i in (0, 1, 2, 95, 96, 97)], [1, 0, 0, 0, 1, 0])
+        self.assertIn("told later: closed without a forecast: https://example.org/98/", self.go(**missed(98))[1])
+
     def test_only_several_failures_in_a_row_are_mailed(self):
         codes = [self.go(now=NOON + i * 900, code=code)[0] for i, code in enumerate((1, 1, 0, 1, 1, 1, 1))]
         self.assertEqual(codes, [0, 0, 0, 0, 0, 1, 0])
+
+    def test_failures_whose_cause_is_told_are_not_mailed_twice(self):
+        codes = [self.go(now=NOON + i * 900, code=1, alerts=["the key is refused"])[0] for i in range(6)]
+        self.assertEqual(codes, [1, 0, 0, 0, 0, 0])
 
     def test_a_crash_is_a_failed_run_that_loses_nothing(self):
         self.go(state="before")
@@ -129,11 +143,14 @@ class TheRuns(Case):
         self.assertIn("out of order", errors.getvalue())
 
     def test_reminds_the_owner_to_delete_the_job_after_the_season(self):
-        end = datetime(2027, 5, 3, tzinfo=timezone.utc).timestamp()
-        self.assertEqual(self.go(now=end - 900)[0], 0)
-        code, log = self.go(now=end)
-        self.assertEqual(code, 1)
-        self.assertIn("delete this cron job", log)
+        for mode in ("run", "off", "check"):
+            self.store.values.clear()
+            self.assertEqual(self.go("off" if mode == "off" else "run", now=AFTER - 900)[0], 0)
+            code, log = self.go(mode, now=AFTER)
+            self.assertEqual((code, self.go(mode, now=AFTER + 900)[0]), (1, 0))
+            self.assertIn("delete this cron job", log)
+            self.assertNotIn("BOT_MODE", log)
+        self.assertNotIn("off", [mode for mode, _ in self.calls])
 
 
 class TheMemory(Case):
@@ -150,6 +167,19 @@ class TheMemory(Case):
                      for now in (NOON, MORNING, MORNING + 900)]
             self.assertEqual(codes, [0, 1, 0])
         self.assertEqual([mode for mode, _ in self.calls], ["run"] * 6)
+
+    def test_what_could_not_be_read_is_never_replaced(self):
+        self.go(state="precious")
+        self.store.refuse = 3                              # absent at the start of the run, back at its end
+        self.assertEqual(self.go(state="poor")[0], 0)
+        self.go()
+        self.assertEqual([state for _, state in self.calls], ["", "", "precious"])
+
+    def test_a_memory_that_cannot_be_written_is_told_once_a_day(self):
+        self.store.full = True
+        codes = [self.go(now=now)[0] for now in (NOON, NOON + 900, MORNING, MORNING + 900)]
+        self.assertEqual(codes, [0, 0, 1, 0])
+        self.assertIn("cannot be written", self.go()[1])
 
     def test_a_restart_that_erases_everything_is_harmless(self):
         self.go(state="first")
@@ -179,20 +209,40 @@ class TheModes(Case):
     def test_an_unknown_mode_is_told(self):
         code, log = self.go("runn")
         self.assertEqual((code, self.calls), (1, []))
-        self.assertIn("BOT_MODE must be one of: off, check, test, run", log)
+        self.assertIn("BOT_MODE must be one of: off, alarm, check, test, run", log)
+        self.assertEqual(self.go("runn", now=NOON + 900)[0], 0)
+
+    def test_the_alarm_can_be_tried_as_often_as_needed(self):
+        for memory in (self.memory, self.memory, Memory("")):
+            code, log = self.go("alarm", memory=memory)
+            self.assertEqual((code, self.calls), (1, []))
+            self.assertIn("TO THE OWNER: this is only a test of the alarm", log)
 
     def test_the_paid_test_is_started_once_a_day_at_most(self):
-        codes = [self.go("test", now=NOON + i * 900, code=1)[0] for i in range(4)]
+        codes = [self.go("test", now=BEFORE + i * 900, code=1)[0] for i in range(4)]
         self.assertEqual([mode for mode, _ in self.calls], ["test"])
-        self.assertEqual(codes, [1, 0, 0, 0])              # its failure is mailed
+        self.assertEqual(codes, [1, 1, 0, 0])              # its failure is mailed, then the test not started
 
     def test_the_paid_test_is_never_started_without_memory(self):
-        code, log = self.go("test", now=MORNING, memory=Memory(""))
-        self.assertEqual((code, self.calls), (1, []))
-        self.assertIn("The test is not started", log)
+        for memory in (Memory(""), self.memory):
+            code, log = self.go("test", now=MORNING, memory=memory)
+            self.assertEqual((code, self.calls), (1, []))
+            self.assertIn("The test is not started", log)
+            self.store.full = True                         # next: it answers, but keeps nothing
 
-    def test_a_check_that_fails_is_mailed(self):
-        self.assertEqual([self.go("check", code=1)[0], self.go("check")[0]], [1, 0])
+    def test_a_check_with_a_problem_never_looks_good(self):
+        self.assertEqual([self.go("check", now=BEFORE + i, code=c)[0] for i, c in enumerate((0, 1, 1, 0))],
+                         [0, 1, 1, 0])
+        self.assertEqual(self.go("check", now=BEFORE, memory=Memory(""))[0], 1)
+        self.store.full = True
+        self.assertEqual(self.go("check", now=BEFORE)[0], 1)
+
+    def test_a_mode_left_on_check_or_test_is_told(self):
+        for mode, now, codes in (("check", BEFORE, [0, 0, 0]), ("test", BEFORE, [0, 1, 0]),
+                                 ("check", NOON, [1, 0, 0]), ("test", NOON, [1, 0, 0])):
+            self.store.values.clear()
+            self.assertEqual([self.go(mode, now=now + i * 900)[0] for i in range(3)], codes, mode)
+        self.assertIn("BOT_MODE is still test: no question", self.go("test")[1])
 
     def test_a_check_keeps_the_state_of_the_runs(self):
         self.go(state="kept")
@@ -208,7 +258,7 @@ class TheModes(Case):
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("missing secret: METACULUS_TOKEN, OPENROUTER_API_KEY", done.stdout)
         self.assertIn("TO THE OWNER: the check found a problem", done.stdout)
-        self.assertEqual(json.loads(self.store.values[b"bot"])["mailed"].keys(), {"the check found a problem"})
+        self.assertIn("the check found a problem", json.loads(self.store.values[b"bot"])["mailed"])
 
 
 if __name__ == "__main__":
