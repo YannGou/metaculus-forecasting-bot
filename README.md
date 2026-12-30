@@ -1,0 +1,91 @@
+# A forecasting bot for Metaculus FutureEval
+
+This bot forecasts every open question of the Metaculus FutureEval seasonal tournament, on its own, using
+several AI models. It runs on GitHub Actions, uses only the Python standard library, and needs two keys: a
+Metaculus bot token and an OpenRouter key.
+
+## How a question is forecast
+
+1. **Free sources.** The bot reads the pages cited by the question (and the FRED series, if one is cited), and looks
+   for similar play-money markets on Manifold.
+2. **Independent research.** Two or three models from different makers each receive the question and these sources. Each
+   one does its own web searches (each with a different search index), opens pages, then writes the facts, its
+   reasoning and a forecast.
+3. **Average.** The forecasts are averaged with fixed weights. Binary forecasts stay between 2% and 98%, every
+   option keeps a small probability (1%, less when there are more than six options), and numeric forecasts keep at
+   least 1% beyond each open bound.
+4. **Posting.** The forecast is posted once, together with a private comment that holds the forecast and the models'
+   reasoning. No forecast is ever revised, and no human sees or changes one before it is posted.
+
+The bot does not use the community prediction, and the models are told not to look for forecasts of the same
+question on Metaculus.
+
+| Tier | Models | Expected cost per question |
+|---|---|---|
+| full | Gemini Helium (weight 2), Kimi K3.2 Flash, DeepSeek V4.1 Flash | $0.17 |
+| economy | Gemini Helium (weight 2), Kimi K3.2 Flash | $0.135 |
+| minimal | Kimi K3.2 Flash, DeepSeek V4.1 Flash | $0.07 |
+
+The tier is chosen for each question from the money left on the key and the part of the season still to come.
+If a model is unavailable, a substitute takes its place. If every call fails, one model forecasts without research.
+
+## Limits that protect the owner
+
+- The bot refuses to start unless the OpenRouter key has a spending limit that never resets, at most $50. That limit
+  is enforced by OpenRouter, not by this code.
+- After $0.45 spent on a question, no new research starts for it. Calls already under way finish, so a question
+  can cost a little more than that in rare cases.
+- A question that failed twice after being paid for is not tried again.
+- The practice round (MiniBench, 11 to 24 January 2027) may use $6 at most.
+- The log of each run is public. It shows the cost and the state of each question, never a forecast, a
+  model's answer or a key.
+- If something needs attention (key refused, budget used up, question missed, AI model or search out of order),
+  the bot opens a GitHub issue, and GitHub sends an e-mail to the owner.
+
+## Setup
+
+1. Put these files in a **public** repository: the pause between two runs is free only there. The folder `.github`
+   is hidden on a Mac: in the Finder, press Cmd+Shift+. to see it. It must be uploaded too, and the upload page
+   may leave it out without saying so. Check on the repository page: `.github` must hold `alert.sh` and a folder
+   `workflows` with three files, and the *Actions* tab must list Forecast, Restart and Try. If a file is missing, use *Add
+   file > Create new file*, type its full path as the name (`.github/workflows/forecast.yml`) and paste its content.
+2. On OpenRouter, buy the credits a few days before the first use: they can take an hour to appear, and new
+   accounts have lower limits for a few days. Keep automatic top-up off. Create a key with a spending limit equal to
+   the credits bought ($50 at most) that never resets, and an expiry date after 3 May 2027, if any.
+3. Add two repository secrets (*Settings > Secrets and variables > Actions*): `METACULUS_TOKEN` (the token of the
+   bot account, not of the human account) and `OPENROUTER_API_KEY`.
+4. Create an environment called `pause` (*Settings > Environments*) with a wait timer of 12 minutes. The bot starts its
+   own next run, and this timer is the pause between two runs. It uses no machine time.
+5. In the *Actions* tab, run **Try** three times: with `check` (spends nothing), with `test` (one unscored question of
+   each type, about $0.70 in all), and with `alarm`. The last one must send you an e-mail; close the test issue
+   afterwards, because an alert about a real problem is added to the open issue.
+6. In *Settings > Secrets and variables > Actions*, open the tab *Variables* (not *Secrets*) and add `BOT_ON` with the
+   value `yes`. Then run **Forecast** once: it must be shown as in progress. If it is marked as skipped, `BOT_ON` is
+   in the wrong place.
+
+**To stop the bot**, set `BOT_ON` to `no`; a run in progress finishes first. To start it again, set `BOT_ON` to `yes`
+and run **Forecast** once: GitHub may start **Restart** only two or three times a day. The bot stops by itself after
+3 May 2027.
+
+**Once a week**, open the *Actions* tab. The newest run of **Forecast** must be less than four hours old and not
+skipped, and **Restart** must not be marked as disabled. Otherwise enable **Restart**, then run **Forecast** once. This is
+the only check that does not depend on GitHub Actions itself.
+
+**Twice during the season, around 20 February and around 10 April**, make any small commit, for example a word in this
+file. GitHub disables **Restart** in a public repository after 60 days without a commit.
+
+## Files
+
+| File | Role |
+|---|---|
+| `bot.py` | the three modes: `check`, `test`, `run` |
+| `forecaster/config.py` | every setting: dates, models, prices, limits |
+| `forecaster/pipeline.py` | one question from start to finish |
+| `forecaster/prompts.py`, `answers.py` | what the models are asked, how their answers are read and averaged |
+| `forecaster/distribution.py` | percentiles turned into the curve Metaculus expects |
+| `forecaster/budget.py` | choice of the tier |
+| `forecaster/llm.py`, `metaculus.py`, `sources.py` | OpenRouter, Metaculus and free web sources |
+| `.github/workflows/` | `forecast` (the chain of runs), `restart` (hourly safety net), `try` (by hand: `check`, `test`, `alarm`) |
+| `.github/alert.sh` | turns a problem into a GitHub issue |
+
+Tests, without any key or network: `python3 -B -m unittest discover -t . -s tests`

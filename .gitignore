@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.env
+.DS_Store
+alert.txt
+issue.txt
+told.json
+told.txt
+state.json
+runs.json
