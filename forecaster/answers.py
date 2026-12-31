@@ -230,6 +230,7 @@ class Opinion:
     weight: float
     answer: object
     text: str
+    cost: float = 0.0
 
 
 def headline(q: Question, forecast) -> str:

@@ -20,7 +20,7 @@ class Result:
     comment: str
     short_comment: str
     cost: float
-    models: list[str]                      # who answered, and how
+    models: list[str]                      # who answered, how, and for how much
     asked: int
     searches: int
     weak: bool                             # the main model of the tier did not answer
@@ -38,11 +38,14 @@ class Purse:
         self.searches = 0
         self._lock = threading.Lock()
 
+    def left(self) -> float:
+        return self.until - time.monotonic()
+
     def ask(self, model: str, prompt: str, seconds: float | None = None, **options) -> Reply:
         # The ceiling stops research only: a plain call costs little and can still save the question.
         if options.get("tools") and self.cost >= config.QUESTION_CAP_USD:
             raise ModelError("ceiling of this question reached")
-        seconds = min(seconds or config.MODEL_CALL_SECONDS, self.until - time.monotonic())
+        seconds = min(seconds or config.MODEL_CALL_SECONDS, self.left())
         if seconds < 1:
             raise ModelError("time of this question used up")
         try:
@@ -116,25 +119,38 @@ def opinion(q: Question, purse: Purse, member: Forecaster, extra: str, now: date
             {"type": "max_cost", "max_cost_in_dollars": member.max_cost}]
     else:
         prompt = prompts.forecast(q, now, extra)
-    ways: list[tuple[str, dict]] = []
-    if member.flex and research:            # near the deadline there is no time for the slow queue
-        ways.append((member.model, {"flex": True, "tries": 2, "provider": member.provider,
-                                    "seconds": config.FLEX_SECONDS, "silence": config.FLEX_SECONDS}))
-    ways.append((member.model, {"provider": member.provider}))
+    ways: list[tuple[str, str, dict]] = []  # model, remark for the log, options
+    if member.half_price and research and purse.left() >= config.QUEUE_SECONDS + config.AFTER_QUEUE_SECONDS:
+        ways.append((member.model, " (half price first)",
+                     {"provider": member.half_price, "seconds": config.QUEUE_SECONDS,
+                      "silence": config.QUEUE_SECONDS}))
+    ways.append((member.model, "", {"provider": member.provider}))
     if member.fallback:
-        ways.append((member.fallback, {"provider": member.fallback_provider}))
+        ways.append((member.fallback, "", {"provider": member.fallback_provider}))
     notes: list[str] = []
-    for model, more in ways:
-        name = model.split("/")[-1] + (" (half price)" if more.get("flex") else "")
+    bought = 0                              # in the queue, without a usable answer
+    for model, remark, more in ways:
+        name = model.split("/")[-1] + remark
         try:
-            reply = purse.ask(model, prompt, **options, **more)
+            reply = purse.ask(model, prompt, buys=1 if remark else 2 - bought, **options, **more)
         except ModelError as error:
             notes.append(f"{name}: {error}")
-            paid = error.unpriced or error.cost > 0.01 or (more.get("flex") and error.timed_out)
-            if research and paid:
-                break                       # that research is, or may be, paid: do not buy it twice
+            # Research that is, or may be, paid for is bought twice at most: in the queue and then, whatever
+            # went wrong there, at full price; or twice at full price. No substitute after that.
+            if research and (error.unpriced or error.cost > 0.01):
+                if not remark:
+                    break
+                bought = 1
             continue
-        return Opinion(name, member.weight, _read(q, purse, reply), reply.text), model == member.model, notes
+        try:
+            answer = _read(q, purse, reply)
+        except (ModelError, BadAnswer) as error:
+            notes.append(f"{name}: {error}")
+            if not remark:
+                break
+            bought = 1
+            continue
+        return Opinion(name, member.weight, answer, reply.text, reply.cost), model == member.model, notes
     raise ModelError(" | ".join(notes))
 
 
@@ -148,7 +164,7 @@ def _read(q: Question, purse: Purse, reply: Reply):
         try:
             return answers.read(q, fixed.text, strict=False)
         except BadAnswer:
-            raise BadAnswer(f"{reply.model.split('/')[-1]}: {first}") from None
+            raise first from None
 
 
 def work(q: Question, llm: OpenRouter, tier: Tier, reader=sources.read, clock=None) -> Result:
@@ -191,16 +207,16 @@ def _work(q: Question, purse: Purse, tier: Tier, reader, now: datetime, research
     if not opinions and stop is None:
         # Last resort: one forecast without tools.
         purse.until += total / 6
+        name = config.LAST_RESORT.split("/")[-1] + " (last resort)"
         try:
             reply = purse.ask(config.LAST_RESORT, prompts.forecast(q, now, extra), max_tokens=16000,
                               effort="high")
-            name = config.LAST_RESORT.split("/")[-1] + " (last resort)"
-            opinions.append(Opinion(name, 1.0, _read(q, purse, reply), reply.text))
+            opinions.append(Opinion(name, 1.0, _read(q, purse, reply), reply.text, reply.cost))
         except (ModelError, BadAnswer) as error:
-            problems.append(str(error))
+            problems.append(f"{name}: {error}")
     if not opinions:
         raise stop or ModelError("no model gave a usable forecast: " + " | ".join(problems))
     forecast = answers.combine(q, [(o.answer, o.weight) for o in opinions])
     return Result(forecast, answers.comment(q, forecast, opinions, tier.name), answers.headline(q, forecast),
-                  purse.cost, [o.model for o in opinions], len(tier.forecasters), purse.searches,
+                  purse.cost, [f"{o.model} ${o.cost:.3f}" for o in opinions], len(tier.forecasters), purse.searches,
                   weak, research and purse.searches == 0, problems)

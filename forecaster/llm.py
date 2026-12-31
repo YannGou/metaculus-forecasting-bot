@@ -16,6 +16,7 @@ import urllib.request
 from dataclasses import dataclass
 
 API = "https://openrouter.ai/api/v1"
+EARLY_SECONDS = 20                          # a call that ends with an error sooner has cost next to nothing
 
 
 class ModelError(Exception):
@@ -23,12 +24,10 @@ class ModelError(Exception):
 
     passing = True
 
-    def __init__(self, message: str, cost: float = 0.0, unpriced: int = 0,
-                 timed_out: bool = False) -> None:
+    def __init__(self, message: str, cost: float = 0.0, unpriced: int = 0) -> None:
         super().__init__(message)
         self.cost = cost                    # what the failed call was billed, as far as known
-        self.timed_out = timed_out
-        self.unpriced = unpriced            # answers cut before their price arrived: probably billed too
+        self.unpriced = unpriced            # answers lost before their price arrived: probably billed too
 
 
 class OutOfMoney(Exception):
@@ -47,6 +46,7 @@ class Reply:
     finish: str
     searches: int = 0
     unpriced: int = 0                      # earlier attempts cut before their price arrived
+    usage: object = None                   # what OpenRouter counted, all steps together
 
 
 @dataclass
@@ -76,6 +76,7 @@ class OpenRouter:
         )
         silence = max(1.0, min(silence, deadline - time.monotonic()))
         begun = 0                           # 1 once the service has accepted a call to a model
+        start = time.monotonic()
         try:
             with urllib.request.urlopen(request, timeout=silence) as response:
                 status, headers, begun = response.status, response.headers, int(body is not None)
@@ -88,11 +89,11 @@ class OpenRouter:
             status, headers, data = error.code, error.headers, _as_dict(_body(error))
         except TimeoutError as error:
             if body is not None:            # the model may still be working: a second call is paid too
-                raise ModelError("no reply in time", unpriced=begun, timed_out=True) from error
+                raise ModelError("no reply in time", unpriced=begun) from error
             raise _Retry("no reply in time") from error
         except (OSError, http.client.HTTPException) as error:
             if body is not None and isinstance(getattr(error, "reason", None), TimeoutError):
-                raise ModelError("no reply in time", timed_out=True) from error
+                raise ModelError("no reply in time") from error
             raise _Retry(f"network: {type(error).__name__}", unpriced=begun) from error
         cost = _cost(data)
         with self._lock:
@@ -107,7 +108,8 @@ class OpenRouter:
             if data.get("cut"):
                 raise _Retry("the answer was cut before its end", cost=cost, unpriced=0 if cost else begun)
             return data
-        # An error can also arrive inside a "200 OK" reply.
+        # An error can also arrive inside a "200 OK" reply. If it comes late, some steps are probably billed.
+        late = int(begun and not cost and time.monotonic() - start > EARLY_SECONDS)
         code = status
         message = ""
         metadata: dict = {}
@@ -130,11 +132,11 @@ class OpenRouter:
         if code == 403 and ("key_limit" in source or "key limit" in message.lower()):
             raise OutOfMoney(message or "the key has reached its limit")
         if code in (402, 408, 409, 425, 429) or code >= 500:
-            raise _Retry(f"{code} {message}", wait, cost=cost, begun=begun)
-        raise ModelError(f"{code} {message}", cost)
+            raise _Retry(f"{code} {message}", wait, cost=cost, unpriced=late, begun=begun)
+        raise ModelError(f"{code} {message}", cost, late)
 
-    def _attempts(self, path: str, body: dict | None, seconds: float, tries: int,
-                  silence: float | None = None) -> tuple[dict, float, int]:
+    def _attempts(self, path: str, body: dict | None, seconds: float, tries: int = 3,
+                  silence: float | None = None, buys: int = 2) -> tuple[dict, float, int]:
         """(reply, dollars lost in failed attempts, answers lost whose price is unknown)."""
         deadline = time.monotonic() + seconds
         reason, lost, unpriced, paid = "no attempt made", 0.0, 0, 0
@@ -150,8 +152,8 @@ class OpenRouter:
                 paid += max(error.unpriced, error.begun, error.cost > 0)
                 wait = error.wait if error.wait is not None else self._pause * 2**attempt
                 wait *= 1 + random.random() / 4
-                # An answer cut half-way is paid for: buy it again once, not more.
-                if paid >= 2 or attempt + 1 == tries or time.monotonic() + wait >= deadline:
+                # An answer cut half-way is paid for: do not buy it again and again.
+                if paid >= buys or attempt + 1 == tries or time.monotonic() + wait >= deadline:
                     break
                 time.sleep(wait)
             except ModelError as error:
@@ -172,8 +174,8 @@ class OpenRouter:
 
     def ask(self, model: str, prompt: str, *, max_tokens: int = 4000, effort: str | None = None,
             tools: list | None = None, stop_tools_when: list | None = None, json_only: bool = False,
-            provider: dict | None = None, flex: bool = False, seconds: float = 600,
-            silence: float | None = None, tries: int = 3) -> Reply:
+            provider: dict | None = None, seconds: float = 600,
+            silence: float | None = None, buys: int = 2) -> Reply:
         body: dict = {"model": model, "messages": [{"role": "user", "content": prompt}],
                       "max_tokens": max_tokens, "stream": True}
         if effort:
@@ -184,11 +186,9 @@ class OpenRouter:
             body["stop_server_tools_when"] = stop_tools_when
         if provider:
             body["provider"] = provider
-        if flex:
-            body["service_tier"] = "flex"
         if json_only:
             body["response_format"] = {"type": "json_object"}
-        data, lost, unpriced = self._attempts("/chat/completions", body, seconds, tries, silence)
+        data, lost, unpriced = self._attempts("/chat/completions", body, seconds, silence=silence, buys=buys)
         cost = _cost(data) + lost
         try:
             choice = data["choices"][0]
@@ -199,7 +199,7 @@ class OpenRouter:
         if not isinstance(text, str) or not text.strip():
             raise ModelError(f"empty answer (finish: {finish or 'unknown'}, ${cost:.3f})", cost, unpriced)
         return Reply(text=text, cost=cost, model=str(data.get("model") or model), finish=finish,
-                     searches=_searches(data), unpriced=unpriced)
+                     searches=_searches(data), unpriced=unpriced, usage=data.get("usage"))
 
 
 def _body(error: urllib.error.HTTPError) -> bytes:
@@ -234,7 +234,7 @@ def _read_stream(response, deadline: float, silence: float) -> dict:
             break
         left = deadline - time.monotonic()
         if left <= 0:
-            raise ModelError("answer too long to arrive", unpriced=1, timed_out=True)
+            raise ModelError("answer too long to arrive", unpriced=1)
         _limit(response, min(silence, left))
         if not line.startswith(b"data:"):   # blank lines and ": OPENROUTER PROCESSING"
             continue
