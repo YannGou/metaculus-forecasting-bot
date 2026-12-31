@@ -1,6 +1,7 @@
 # Started by hand, to verify the setup.
 #   check  verifies the two keys and spends nothing
-#   test   forecasts one question of each type in the unscored testing area (about $0.70 in all)
+#   price  one short web search by the main model, to read its real price (2 or 3 cents)
+#   test   forecasts one question of each type in the unscored testing area ($0.60 to $0.85 in all)
 #   alarm  opens a test issue, to verify that GitHub's e-mail reaches you; close the issue afterwards
 name: Try
 
@@ -10,7 +11,7 @@ on:
       what:
         description: What to do
         type: choice
-        options: [check, test, alarm]
+        options: [check, price, test, alarm]
         default: check
 
 permissions:
