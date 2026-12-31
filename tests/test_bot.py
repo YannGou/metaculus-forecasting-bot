@@ -262,7 +262,7 @@ class Money(Case):
         self.bot = self.again()
         self.bot.clock = lambda: january + timedelta(hours=3)
         self.go()
-        self.assertEqual(self.bot.alerts, [])
+        self.assertEqual((self.bot.alerts, self.bot.state.total[:2]), ([], [4, 1]))     # counted, but as planned
 
     def test_reminds_the_owner_to_pay_for_the_season(self):
         for month, day, left, told in ((1, 21, 9.0, 0), (1, 22, 9.0, 1), (1, 25, 15.0, 1), (1, 31, 15.0, 1),
@@ -964,6 +964,39 @@ class Trouble(Case):
             self.go()
             self.assertEqual(len(self.bot.alerts), told, hours)
 
+    def test_questions_closed_during_a_long_stop_are_all_counted(self):
+        def closed(number, days):
+            end = NOON - timedelta(days=days)
+            return question(number, status="closed", open_time=(end - timedelta(hours=3)).isoformat(),
+                            scheduled_close_time=end.isoformat(), spot_scoring_time=None)
+        self.start({SEASON: [closed(1, 0.1), closed(2, 1.5), closed(3, 4.9), closed(4, 5.1), closed(5, 3)]})
+        self.bot.state.total = [7, 0, int((NOON - timedelta(days=5)).timestamp()), int(NOON.timestamp())]
+        self.bot.state.told = [9005]
+        self.go()
+        self.assertEqual((self.bot.state.total[:2], sorted(self.bot.state.told)), ([7, 3], [9001, 9002, 9003, 9005]))
+        self.bot = self.again()
+        self.go()
+        self.assertEqual((self.bot.state.total[:2], self.bot.alerts), ([7, 3], []))     # each of them once
+
+    def test_questions_of_the_round_before_are_not_missed(self):
+        """Until the first day, the address of the practice round leads to the round before."""
+        old = question(1, status="closed", open_time="2027-01-10T20:00:00Z",
+                       scheduled_close_time="2027-01-10T23:00:00Z", spot_scoring_time=None)
+        self.start({PRACTICE: [old]}, now=datetime(2027, 1, 11, 1, tzinfo=timezone.utc))
+        self.go()
+        self.assertEqual((self.bot.state.total[1], self.bot.alerts), (0, []))
+
+    def test_a_question_that_closes_between_two_lists_is_counted_once(self):
+        dates = dict(open_time="2027-02-01T07:00:00Z", spot_scoring_time="2027-02-01T10:00:00Z")
+        self.start({SEASON: [question(1, status=status, **dates) for status in ("open", "closed")]})
+        self.go()
+        self.assertEqual((self.bot.state.total[1], self.bot.alerts[0].count("https:")), (1, 1))
+
+    def test_a_season_of_missed_questions_is_remembered(self):
+        """If one were forgotten, it would be counted and told again at every run."""
+        state = program.State(json.dumps({"told": list(range(400))}))
+        self.assertEqual(program.State(state.text()).told, list(range(400)))
+
     def test_a_question_forecast_in_time_is_not_missed(self):
         done = question(1, status="closed", open_time="2027-02-01T07:00:00Z",
                         scheduled_close_time="2027-02-01T10:00:00Z", spot_scoring_time=None,
@@ -971,6 +1004,57 @@ class Trouble(Case):
         self.start({SEASON: [done]})
         self.go()
         self.assertEqual(self.bot.alerts, [])
+
+    def test_the_total_goes_on_from_run_to_run(self):
+        gone = question(5, status="closed", open_time="2027-02-01T07:00:00Z",
+                        scheduled_close_time="2027-02-01T10:00:00Z", spot_scoring_time=None)
+        self.start({SEASON: [question(1), question(2, "multiple_choice"), gone]})
+        self.assertIn(" So far, since 01 Feb 11:00 UTC: 2 posted, 1 missed, last forecast 01 Feb 11:00\n", self.whole()[1])
+        self.world.posts[SEASON].append(question(3))
+        self.bot = self.again()
+        self.bot.clock = lambda: NOON + timedelta(minutes=15)
+        self.assertIn(" So far, since 01 Feb 11:00 UTC: 3 posted, 1 missed, last forecast 01 Feb 11:15\n", self.whole()[1])
+
+    def test_the_season_is_counted_apart_from_the_practice_round(self):
+        self.start()
+        for day, hour, line in ((10, 23, ""), (11, 1, "11 Jan 01:00 UTC: 0 posted, 0 missed, last forecast none"),
+                                (11, 2, "11 Jan 01:00 UTC: 1 posted, 2 missed, last forecast 11 Jan 02:00"),
+                                (24, 2, "11 Jan 01:00 UTC: 1 posted, 2 missed, last forecast 11 Jan 02:00"),
+                                (25, 1, "25 Jan 01:00 UTC: 0 posted, 0 missed, last forecast none"),
+                                (25, 2, "25 Jan 01:00 UTC: 0 posted, 0 missed, last forecast none")):
+            now = datetime(2027, 1, day, hour, tzinfo=timezone.utc)
+            self.world.posts.update({SEASON: [], PRACTICE: []})
+            if (day, hour) == (11, 2):
+                self.world.posts[PRACTICE] = [
+                    question(n, status=status, spot_scoring_time=None, open_time=f"2027-01-11T{opened}:00Z",
+                             scheduled_close_time=f"2027-01-11T{closes}:00Z")
+                    for n, status, opened, closes in ((1, "open", "01:30", "04:30"), (2, "closed", "00:10", "01:10"),
+                                                      (3, "closed", "00:20", "01:20"))]
+            self.bot, self.out = self.again(), io.StringIO()
+            self.bot.clock = lambda now=now: now
+            self.assertEqual(self.whole()[1].partition(" So far, since ")[2].strip(), line, now)
+            self.assertEqual(len(self.bot.alerts), (day, hour) == (11, 2), now)
+
+    def test_days_of_the_season_without_a_forecast_raise_an_alert(self):
+        opens = datetime(2027, 1, 25, tzinfo=timezone.utc)
+        for days, last, told in ((4.9, 0, []), (5, 0, ["5 days"]), (5.9, 0, ["5 days"]), (6.1, 0, []), (10, 0, ["10 days"]),
+                                 (20, 15.1, []), (20, 15, ["5 days"])):
+            self.start({}, now=opens + timedelta(days=days))
+            self.bot.state.total = [9, 0, int(opens.timestamp()), last and int((opens + timedelta(days=last)).timestamp())]
+            alert = self.whole()[2]
+            self.assertEqual([a.split("for ")[1].split(":")[0] for a in alert.splitlines()], told, days)
+
+    def test_a_forecast_ends_the_silence_and_a_quiet_practice_round_is_normal(self):
+        self.start({SEASON: [question(1)]})
+        self.bot.state.total = [9, 0, *[int((NOON - timedelta(days=n)).timestamp()) for n in (7, 5)]]
+        self.go()
+        self.assertEqual((self.posted(), self.bot.alerts), ([9001], []))
+        for day in (21, 24):                                   # on the 24th, the season is already being watched
+            now = datetime(2027, 1, day, 12, tzinfo=timezone.utc)
+            self.start({}, now=now)
+            self.bot.state.total = [60, 0, *[int((now - timedelta(days=n)).timestamp()) for n in (10, 5)]]
+            self.go()
+            self.assertEqual((self.bot.alerts, self.bot.state.total[0]), ([], 60), day)
 
     def test_a_stalled_model_does_not_block_the_bot(self):
         def trouble(service, method, path, body, count):
@@ -1044,10 +1128,12 @@ class Modes(Case):
 
     def test_a_damaged_state_is_ignored(self):
         for text in ("", "{", "[]", "3", '{"tries": 3, "told": "x", "down": null}', '{"tries": {"1": "a"}}',
-                     '{"bill": 3, "slow": "x"}', '{"bill": [1, 2]}', '{"bill": ["a", 1, 2]}', '{"bill": [1, null, 2]}'):
+                     '{"bill": 3, "slow": "x"}', '{"bill": [1, 2]}', '{"bill": ["a", 1, 2]}', '{"bill": [1, null, 2]}',
+                     '{"total": 3}', '{"total": [1, 2, 3]}', '{"total": [1, 2, 3, "a"]}', '{"total": [1, 2, 3, 1e300]}',
+                     '{"total": [1, 2, NaN, 3]}', '{"total": [1, 2, -1e300, 3]}'):
             state = program.State(text)
-            self.assertEqual((state.tries, state.told, state.down, state.slow, state.bill),
-                             ({}, [], 0, 0, [0, 0.0, 0.0]), text)
+            self.assertEqual((state.tries, state.told, state.down, state.slow, state.bill, state.total),
+                             ({}, [], 0, 0, [0, 0.0, 0.0], [0, 0, 0, 0]), text)
 
     def test_the_log_appears_line_by_line(self):
         self.start()
