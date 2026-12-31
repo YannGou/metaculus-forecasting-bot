@@ -100,6 +100,7 @@ PAID_TRIES = 2                            # a question that failed this many tim
 OUTAGE_RUNS = 3                           # runs in a row without Metaculus or OpenRouter before an alert
 WEAK_QUESTIONS = 6                        # questions in a row without the main model before an alert
 BARE_QUESTIONS = 3                        # questions in a row without any web search before an alert
+QUIET_DAYS = 5                            # days of the season without any forecast before an alert (then every 5 days)
 SLOW_QUESTIONS = 3                        # questions in a row lost in the half-price queue before leaving it...
 QUEUE_AGAIN = 10                          # ... and trying it again for one question out of this many
 PRICE_QUESTIONS = 10                      # compare what was paid with what was planned every so many questions
