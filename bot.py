@@ -48,15 +48,28 @@ class State:
             if isinstance(tries, dict) else {}                 # post -> paid attempts that failed
         told = data.get("told")
         self.told = [t for t in told if isinstance(t, int)] if isinstance(told, list) else []
-        self.down, self.weak, self.bare = (
-            data[k] if isinstance(data.get(k), int) else 0 for k in ("down", "weak", "bare"))
+        self.down, self.weak, self.bare, self.slow = (
+            data[k] if isinstance(data.get(k), int) else 0 for k in ("down", "weak", "bare", "slow"))
         bill = data.get("bill")            # questions, dollars paid, dollars planned
         self.bill = bill if isinstance(bill, list) and len(bill) == 3 \
             and all(isinstance(v, (int, float)) for v in bill) else [0, 0.0, 0.0]
 
     def text(self) -> str:
-        return json.dumps({"tries": dict(list(self.tries.items())[-200:]), "told": self.told[-200:],
-                           "down": self.down, "weak": self.weak, "bare": self.bare, "bill": self.bill})
+        return json.dumps({"tries": dict(list(self.tries.items())[-200:]), "told": self.told[-200:], "down": self.down,
+                           "weak": self.weak, "bare": self.bare, "slow": self.slow, "bill": self.bill})
+
+    def try_queue(self) -> bool:
+        """Ask the half-price queue? Not while it only wastes time and money, except once in a while, to see."""
+        if self.slow < config.SLOW_QUESTIONS:
+            return True
+        self.slow += 1
+        return self.slow % config.QUEUE_AGAIN == 0
+
+    def queue_did(self, answered: bool | None) -> None:
+        if answered:
+            self.slow = 0
+        elif answered is False and self.slow < config.SLOW_QUESTIONS:
+            self.slow += 1
 
 
 class Bot:
@@ -159,7 +172,16 @@ class Bot:
                     self.alert("the AI budget is used up; season questions are being missed")
                 return
             extra = {} if self.reader is None else {"reader": self.reader}
-            result = pipeline.work(q, self.llm, tier, clock=self.clock, **extra)
+            # The half-price queue is asked only if, should it be too slow, there is still time for the full price and
+            # for a Metaculus that is down when the forecast is ready.
+            queue = tier.forecasters[0].half_price is not None \
+                and q.seconds_left(self.clock()) >= config.QUESTION_SECONDS + config.POST_SECONDS
+            with self._lock:
+                slow = queue and not self.state.try_queue()
+            self.say(f"{q.url} started | {tier.name}" + (" | not in the queue, too slow lately" if slow else ""))
+            result = pipeline.work(q, self.llm, tier, queue and not slow, clock=self.clock, **extra)
+            with self._lock:
+                self.state.queue_did(result.queue)
             try:
                 if not self.submit(q, result, trial):
                     self.say(f"{q.url} already forecast by another run")
@@ -307,7 +329,7 @@ class Bot:
     def test(self) -> None:
         self.account()
         if self.money()[0] < config.TRIAL_NEEDS_USD:
-            raise Setup(f"the test needs at least ${config.TRIAL_NEEDS_USD:.0f} left on the OpenRouter key")
+            raise Setup(f"the test needs at least ${config.TRIAL_NEEDS_USD:.2f} left on the OpenRouter key")
         found: dict[str, Question] = {}
         for post in self.metaculus.posts([config.TEST_AREA], "open"):
             q = parse_post(post)

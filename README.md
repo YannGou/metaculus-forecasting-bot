@@ -30,7 +30,9 @@ The tier is chosen for each question from the money left on the key and the part
 If a model is unavailable, a substitute takes its place. If every call fails, one model forecasts without research.
 
 Gemini Helium is first asked through Google's half-price queue, which may be slow. If the queue fails, or gives no answer
-within 20 minutes, the same research is bought at full price. The log shows what each model really cost.
+within 20 minutes, the same research is bought at full price. After three questions in a row lost in this way, the queue is
+tried for one question in ten only, until it answers again. The log shows what each model really cost, and about how much was
+lost in calls that failed.
 
 ## Limits that protect the owner
 
@@ -63,8 +65,8 @@ within 20 minutes, the same research is bought at full price. The log shows what
 4. Create an environment called `pause` (*Settings > Environments*) with a wait timer of 12 minutes. The bot starts its
    own next run, and this timer is the pause between two runs. It uses no machine time.
 5. In the *Actions* tab, run **Try** three times: with `check` (spends nothing), with `test` (one unscored question of
-   each type, $0.60 to $0.85 in all), and with `alarm`. The last one must send you an e-mail; close the test issue
-   afterwards, because an alert about a real problem is added to the open issue.
+   each type, $0.60 to $0.85 in all, up to $1.25 if the queue is slow), and with `alarm`. The last one must send you an
+   e-mail; close the test issue afterwards, because an alert about a real problem is added to the open issue.
 6. In *Settings > Secrets and variables > Actions*, open the tab *Variables* (not *Secrets*) and add `BOT_ON` with the
    value `yes`. Then run **Forecast** once: it must be shown as in progress. If it is marked as skipped, `BOT_ON` is
    in the wrong place.
@@ -110,7 +112,7 @@ pay for the same questions. On GitHub, `BOT_ON` must then be absent or `no`.
    | `alarm` | the run is marked as failed **and an e-mail arrives** (look in the spam folder too) |
    | `check` | spends nothing; the run is not marked as failed, and its log says that the memory answers and that the token and the key are accepted |
    | `price` | 2 or 3 cents, once a day at most; the log shows the bill of one short search by the main model |
-   | `test` | $0.60 to $0.85 in all, once a day at most; the log shows one question of each type posted |
+   | `test` | $0.60 to $0.85 in all, once a day at most; the log shows one question of each type posted. If Google's queue is slow, it takes half an hour and up to $1.25: leave it alone |
    | `run` | nothing before the first day of the practice round: the bot waits for it by itself |
 
 6. Leave `BOT_MODE` on `run` and set the schedule to `3,18,33,48 * * * *`. An hour later, the page *Runs* must show
