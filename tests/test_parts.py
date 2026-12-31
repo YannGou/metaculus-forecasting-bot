@@ -15,6 +15,7 @@ from forecaster.answers import BadAnswer
 from forecaster.distribution import Scale, cdf_from_percentiles, quantile
 from forecaster.metaculus import parse_post
 
+from . import REAL
 from .fake import question, server_check
 
 
@@ -242,8 +243,30 @@ class Budget(unittest.TestCase):
         self.assertEqual(budget.choose_tier(now, 46.0, 4.0, True), config.MINIMAL)
         self.assertIsNone(budget.choose_tier(now, 44.05, 5.95, True))
 
+    def test_time_limits_fit_together(self):
+        # a question gets 5/6 of its time for research: the free sources, then the slow queue, then the full price
+        self.assertGreaterEqual(config.QUESTION_SECONDS * 5 / 6,
+                                config.SOURCES_SECONDS + config.QUEUE_SECONDS + config.AFTER_QUEUE_SECONDS)
+        # the longest answer has the time to arrive, even at 30 tokens per second
+        for member in (m for tier in config.TIERS for m in tier.forecasters):
+            self.assertLess(member.max_tokens / 30, min(config.MODEL_CALL_SECONDS, config.QUEUE_SECONDS))
+        # the last question started must end, and be posted, before the run is stopped after 90 minutes
+        self.assertLess(config.RUN_SECONDS + config.QUESTION_SECONDS, config.JOB_SECONDS)
+        self.assertLess(config.JOB_SECONDS, 90 * 60)
+        # two full waves of questions, and the pause before the next run, fit in the three hours of a question
+        self.assertLess(2 * (config.RUN_SECONDS + config.QUESTION_SECONDS) + 15 * 60, 180 * 60)
+
     def test_nothing_left(self):
         self.assertIsNone(budget.choose_tier(datetime(2027, 3, 1, tzinfo=timezone.utc), 0.05, 49.95, False))
+
+
+class Calendar(unittest.TestCase):
+    def test_the_real_one_makes_sense(self):
+        season, practice = REAL
+        self.assertNotEqual(season.slug, practice.slug)
+        self.assertLess(practice.first_day, practice.last_day)
+        self.assertLessEqual(practice.last_day, season.first_day)      # one key pays for both: never at the same time
+        self.assertTrue(80 <= (season.last_day - season.first_day).days <= 130)
 
 
 class Dates(unittest.TestCase):

@@ -101,7 +101,7 @@ def as_stream(data: dict) -> bytes:
 
 
 FIELDS = {"model", "messages", "max_tokens", "stream", "reasoning", "tools", "stop_server_tools_when",
-          "provider", "service_tier", "response_format"}
+          "provider", "response_format"}
 
 
 class World:
@@ -112,7 +112,8 @@ class World:
         self.forecasts: list[tuple[int, dict]] = []
         self.comments: list[dict] = []
         self.calls: list[dict] = []         # bodies sent to the models
-        self.key = {"limit": 50, "limit_remaining": 50.0, "usage": 0.0, "limit_reset": None}
+        # enough on 1 February for the tier "economy", not for "full"
+        self.key = {"limit": 42, "limit_remaining": 42.0, "usage": 0.0, "limit_reset": None}
         self.me = {"id": 1, "username": "a-bot", "is_bot": True, "is_primary_bot": True}
         self.answer = default_answer        # body -> text
         self.cost = 0.01

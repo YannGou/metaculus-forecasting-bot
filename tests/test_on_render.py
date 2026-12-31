@@ -126,6 +126,16 @@ class TheRuns(Case):
         self.assertEqual([self.go(**missed(i))[0] for i in (0, 1, 2, 95, 96, 97)], [1, 0, 0, 0, 1, 0])
         self.assertIn("told later: closed without a forecast: https://example.org/98/", self.go(**missed(98))[1])
 
+    def test_a_problem_never_hides_a_worse_one(self):
+        texts = ("Metaculus refused a forecast (error 400)", "Metaculus refused a forecast (error 403)")
+        self.assertEqual([self.go(now=NOON + i * 900, alerts=[text])[0] for i, text in enumerate(texts)], [1, 1])
+
+    def test_amounts_and_post_numbers_do_not_make_new_problems(self):
+        for text, numbers in (("a question cannot be read: post {}", (45517, 46223)),
+                              ("the AI models cost more than planned: ${:.2f} for 10 questions", (1.85, 2.4))):
+            codes = [self.go(now=NOON + i * 900, alerts=[text.format(n)])[0] for i, n in enumerate(numbers)]
+            self.assertEqual(codes, [1, 0], text)
+
     def test_only_several_failures_in_a_row_are_mailed(self):
         codes = [self.go(now=NOON + i * 900, code=code)[0] for i, code in enumerate((1, 1, 0, 1, 1, 1, 1))]
         self.assertEqual(codes, [0, 0, 0, 0, 0, 1, 0])
@@ -162,11 +172,11 @@ class TheMemory(Case):
         self.assertIn("it answers", log)
 
     def test_without_it_the_bot_works_and_one_mail_a_day_is_sent(self):
-        for nothing in (Memory(""), Memory("redis://127.0.0.1:1", pause=0)):
+        for nothing in (Memory(""), Memory("redis://red-abc:6379x"), Memory("redis://127.0.0.1:1", pause=0)):
             codes = [self.go(now=now, memory=nothing, alerts=["the key is refused"])[0]
                      for now in (NOON, MORNING, MORNING + 900)]
             self.assertEqual(codes, [0, 1, 0])
-        self.assertEqual([mode for mode, _ in self.calls], ["run"] * 6)
+        self.assertEqual([mode for mode, _ in self.calls], ["run"] * 9)
 
     def test_what_could_not_be_read_is_never_replaced(self):
         self.go(state="precious")
@@ -188,9 +198,14 @@ class TheMemory(Case):
         self.assertEqual(self.calls[-1], ("run", ""))
 
     def test_unreadable_content_is_ignored(self):
-        for content in (b"not json", b"[1, 2]"):
+        for content in (b"not json", b"[1, 2]", b'{"mailed": [1]}', b'{"mailed": {"x": "text"}}', b'{"failures": "a"}',
+                        b'{"failures": Infinity}', b'{"state": 5}', b'{"state": "a\\u0000b"}'):
             self.store.values[b"bot"] = content
-            self.assertEqual(self.go()[0], 0)
+            self.assertEqual([self.go(code=1)[0], self.go()[0]], [0, 0], content)
+
+    def test_a_mail_dated_in_the_future_silences_nothing(self):
+        self.store.values[b"bot"] = b'{"mailed": {"the key is refused": Infinity}}'
+        self.assertEqual(self.go(alerts=["the key is refused"])[0], 1)
 
     def test_an_answer_cut_short_is_an_error(self):
         with mock.patch.object(on_render.socket, "create_connection") as connect:
@@ -209,7 +224,7 @@ class TheModes(Case):
     def test_an_unknown_mode_is_told(self):
         code, log = self.go("runn")
         self.assertEqual((code, self.calls), (1, []))
-        self.assertIn("BOT_MODE must be one of: off, alarm, check, test, run", log)
+        self.assertIn("BOT_MODE must be one of: off, alarm, check, price, test, run", log)
         self.assertEqual(self.go("runn", now=NOON + 900)[0], 0)
 
     def test_the_alarm_can_be_tried_as_often_as_needed(self):
@@ -218,17 +233,21 @@ class TheModes(Case):
             self.assertEqual((code, self.calls), (1, []))
             self.assertIn("TO THE OWNER: this is only a test of the alarm", log)
 
-    def test_the_paid_test_is_started_once_a_day_at_most(self):
-        codes = [self.go("test", now=BEFORE + i * 900, code=1)[0] for i in range(4)]
-        self.assertEqual([mode for mode, _ in self.calls], ["test"])
-        self.assertEqual(codes, [1, 1, 0, 0])              # its failure is mailed, then the test not started
+    def test_a_paid_mode_is_started_once_a_day_at_most(self):
+        for paid in ("test", "price"):
+            codes = [self.go(paid, now=BEFORE + i * 900, code=1)[0] for i in range(4)]
+            self.assertEqual([mode for mode, _ in self.calls], [paid])
+            self.assertEqual(codes, [1, 1, 0, 0])          # its failure is mailed, then the mode left on it
+            self.calls.clear()
 
-    def test_the_paid_test_is_never_started_without_memory(self):
-        for memory in (Memory(""), self.memory):
-            code, log = self.go("test", now=MORNING, memory=memory)
-            self.assertEqual((code, self.calls), (1, []))
-            self.assertIn("The test is not started", log)
-            self.store.full = True                         # next: it answers, but keeps nothing
+    def test_a_paid_mode_is_never_started_without_memory(self):
+        for paid in ("test", "price"):
+            self.store.full = False
+            for memory in (Memory(""), self.memory):
+                code, log = self.go(paid, now=MORNING, memory=memory)
+                self.assertEqual((code, self.calls), (1, []))
+                self.assertIn(f"Mode {paid} is not started", log)
+                self.store.full = True                     # next: it answers, but keeps nothing
 
     def test_a_check_with_a_problem_never_looks_good(self):
         self.assertEqual([self.go("check", now=BEFORE + i, code=c)[0] for i, c in enumerate((0, 1, 1, 0))],
@@ -239,7 +258,8 @@ class TheModes(Case):
 
     def test_a_mode_left_on_check_or_test_is_told(self):
         for mode, now, codes in (("check", BEFORE, [0, 0, 0]), ("test", BEFORE, [0, 1, 0]),
-                                 ("check", NOON, [1, 0, 0]), ("test", NOON, [1, 0, 0])):
+                                 ("check", NOON, [1, 0, 0]), ("test", NOON, [1, 0, 0]),
+                                 ("price", BEFORE, [0, 1, 0]), ("price", NOON, [1, 0, 0])):
             self.store.values.clear()
             self.assertEqual([self.go(mode, now=now + i * 900)[0] for i in range(3)], codes, mode)
         self.assertIn("BOT_MODE is still test: no question", self.go("test")[1])

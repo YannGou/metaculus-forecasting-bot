@@ -11,9 +11,10 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 import bot as program
-from forecaster import config
+from forecaster import config, llm
 from forecaster.llm import OpenRouter
 from forecaster.metaculus import Metaculus
 
@@ -21,7 +22,7 @@ from .fake import Servers, World, default_answer, question
 
 POST = "/questions/bulk-forecast-comment/"
 NOON = datetime(2027, 2, 1, 11, 0, tzinfo=timezone.utc)
-SEASON = config.SEASON.slug
+SEASON, PRACTICE = config.SEASON.slug, config.PRACTICE.slug
 ALL = [question(1), question(2, "multiple_choice"), question(3, "numeric"), question(4, "discrete")]
 
 
@@ -32,7 +33,7 @@ def no_web(url, *_):
 class Case(unittest.TestCase):
     def start(self, posts=None, now=NOON, token="good-token", key="good-key", **world):
         posts = posts if posts is not None else {SEASON: json.loads(json.dumps(ALL))}
-        for slug in (SEASON, "minibench", config.TEST_AREA):
+        for slug in (SEASON, PRACTICE, config.TEST_AREA):
             posts.setdefault(slug, [])      # the three exist on the server
         self.world = World(posts)
         for name, value in world.items():
@@ -148,7 +149,7 @@ class Normal(Case):
 class Tournaments(Case):
     def both(self, now):
         self.start({SEASON: [question(1, scheduled_close_time=None, spot_scoring_time=None)],
-                    "minibench": [question(2, scheduled_close_time=None, spot_scoring_time=None)]}, now=now)
+                    PRACTICE: [question(2, scheduled_close_time=None, spot_scoring_time=None)]}, now=now)
         self.go()
         return self.posted()
 
@@ -222,7 +223,7 @@ class Money(Case):
     def test_the_tier_follows_the_money(self):
         # the same tiers at the start of the season and near its end
         far = dict(scheduled_close_time=None, spot_scoring_time=None)
-        for month, left, tier, models in ((2, 38.0, "economy", "2/2"), (2, 15.0, "minimal", "2/2"),
+        for month, left, tier, models in ((2, 34.0, "economy", "2/2"), (2, 15.0, "minimal", "2/2"),
                                           (3, 40.0, "full", "3/3"), (4, 4.0, "minimal", "2/2")):
             self.start({SEASON: [question(1, **far)]}, now=datetime(2027, month, 15, 11, tzinfo=timezone.utc))
             self.world.key.update(limit_remaining=left, usage=50 - left)
@@ -242,8 +243,9 @@ class Money(Case):
                     {"finish_reason": "length", "message": {"content": ""}}]}
         self.start({SEASON: [question(1)]}, trouble=trouble)
         log = self.go()
-        self.assertEqual(self.world.count["or POST /chat/completions"], 4)   # keywords, 2 members, last resort
-        self.assertIn("$0.260", log)
+        # keywords, the main model in the queue and at full price, the other member, the last resort
+        self.assertEqual(self.world.count["or POST /chat/completions"], 5)
+        self.assertIn("$0.380", log)
         self.assertEqual(len(self.world.forecasts), 1)
 
     def test_the_last_practice_money_is_used_without_a_false_alert(self):
@@ -251,11 +253,11 @@ class Money(Case):
         start = (january - timedelta(hours=1)).isoformat()
         dates = dict(open_time=start, scheduled_close_time=(january + timedelta(hours=2)).isoformat(),
                      spot_scoring_time=None)
-        self.start({"minibench": [question(i, **dates) for i in range(1, 6)]}, now=january, cost=0.02)
-        self.world.key.update(limit_remaining=44.30, usage=5.70)
+        self.start({PRACTICE: [question(i, **dates) for i in range(1, 6)]}, now=january, cost=0.02)
+        self.world.key.update(limit_remaining=44.25, usage=5.75)
         self.go()
-        self.assertEqual(len(self.world.forecasts), 4)         # four times 7 cents, not five
-        left = next(p for p in self.world.posts["minibench"] if p["id"] not in self.posted())
+        self.assertEqual(len(self.world.forecasts), 4)         # four times 5.5 cents, not five
+        left = next(p for p in self.world.posts[PRACTICE] if p["id"] not in self.posted())
         left["question"]["status"] = "closed"
         self.bot = self.again()
         self.bot.clock = lambda: january + timedelta(hours=3)
@@ -280,11 +282,14 @@ class Money(Case):
         def trouble(service, method, path, body, count):
             if "chat" in path and '"queries"' not in body["messages"][0]["content"]:
                 bought.append((body["model"], bool(body.get("tools"))))
+                if body.get("tools") and "helium" in body["model"]:
+                    queued.append("flex" in str(body.get("provider")))
                 return 200, cut
         bought: list = []
+        queued: list[bool] = []
         self.start({SEASON: [question(1)]}, trouble=trouble)
         log = self.go()
-        self.assertEqual(bought.count(("google/gemini-helium", True)), 2)      # once more, then no more
+        self.assertEqual(queued, [True, False])                                # once more, at full price
         self.assertEqual(sum(tools for _, tools in bought), 4)                 # and no substitute
         self.assertIn("Money:", log)
         for _ in range(3):
@@ -306,8 +311,8 @@ class Money(Case):
             if "chat" in path:
                 time.sleep(0.5)
         self.start({SEASON: [question(1)]}, trouble=trouble)
-        before = config.MODEL_CALL_SECONDS, config.FLEX_SECONDS
-        config.MODEL_CALL_SECONDS = config.FLEX_SECONDS = 1.0
+        before = config.MODEL_CALL_SECONDS, config.QUEUE_SECONDS
+        config.MODEL_CALL_SECONDS = config.QUEUE_SECONDS = 1.0
         self.bot.llm._silence = 0.2
         try:
             for _ in range(3):
@@ -315,12 +320,26 @@ class Money(Case):
                 self.assertEqual(self.bot.state.tries, {})
                 self.bot = self.again()
         finally:
-            config.MODEL_CALL_SECONDS, config.FLEX_SECONDS = before
+            config.MODEL_CALL_SECONDS, config.QUEUE_SECONDS = before
+
+    def test_prices_above_the_plan_raise_an_alert(self):
+        # three calls per question in the tier "economy", planned at $0.125: 1.25 and 1.15 times the plan
+        for cost, told in ((0.052, ["$1.56 for 10 questions instead of $1.25"]), (0.048, [])):
+            self.start({SEASON: [question(i) for i in range(1, 11)]}, cost=cost)
+            later = self.world.posts[SEASON][6:]
+            del self.world.posts[SEASON][6:]
+            self.go()
+            self.assertEqual((self.bot.alerts, self.bot.state.bill[0]), ([], 6))
+            self.world.posts[SEASON] += later
+            self.bot = self.again()                            # the count goes on from run to run
+            self.go()
+            self.assertEqual([a.split("planned: ")[1] for a in self.bot.alerts], told)
+            self.assertEqual(self.bot.state.bill[0], 0)
 
     def test_practice_has_its_own_ceiling(self):
         january = datetime(2027, 1, 24, 11, tzinfo=timezone.utc)
         free = dict(scheduled_close_time=None, spot_scoring_time=None)
-        self.start({SEASON: [question(1, **free)], "minibench": [question(2, **free)]}, now=january)
+        self.start({SEASON: [question(1, **free)], PRACTICE: [question(2, **free)]}, now=january)
         self.world.key.update(limit_remaining=43.99, usage=6.01)
         self.go()
         self.assertEqual(self.posted(), [9001])
@@ -350,15 +369,115 @@ class Trouble(Case):
         self.assertIn("2/2 models: gemini-4-hydrogen", log)
         self.assertIn("note: gemini-helium: 502", log)         # a substitution leaves a trace
 
+    def helium(self):
+        return [c for c in self.world.calls if "helium" in c["model"]]
+
+    def test_the_half_price_host_is_named_first_and_the_others_stay_allowed(self):
+        log = self.one()
+        (call,) = self.helium()
+        # "only" or "allow_fallbacks" would lose a paid research as soon as the cheap queue is full
+        self.assertEqual(call["provider"], {"order": ["google-ai-studio/flex"]})
+        self.assertIn("2/2 models: gemini-helium (half price first) $0.010, kimi-k3.2-flash $0.010 |", log)
+
     def test_half_price_service_first_then_the_normal_one(self):
         def trouble(service, method, path, body, count):
-            if "chat" in path and body.get("service_tier") == "flex":
+            if "chat" in path and "flex" in str(body.get("provider")):
                 return 429, {"error": {"code": 429, "message": "no capacity"}}
         self.one(trouble)
-        helium = [c for c in self.world.calls if "helium" in c["model"]]
-        self.assertEqual([c.get("service_tier") for c in helium], [None])
-        self.assertIn("note: gemini-helium (half price): 429", self.out.getvalue())
+        self.assertEqual([c.get("provider") for c in self.helium()], [None])
+        self.assertIn("note: gemini-helium (half price first): 429", self.out.getvalue())
         self.assertAlmostEqual(self.world.forecasts[0][1]["probability_yes"], 0.30)
+
+    def test_whatever_fails_in_the_queue_the_main_model_is_bought_at_full_price(self):
+        cut = {"cut": True, "choices": [{"finish_reason": None, "message": {"content": "The ev"}}]}
+        lost = {"choices": [], "error": {"code": 502, "message": "lost"}}
+        empty = {"choices": [{"finish_reason": "length", "message": {"content": ""}}], "usage": {"cost": 0.09}}
+        for reply in (cut, lost, empty):
+            def trouble(service, method, path, body, count, reply=reply):
+                if "chat" in path and "flex" in str(body.get("provider")):
+                    queued.append(1)
+                    return 200, reply
+            queued: list[int] = []
+            log = self.one(trouble)
+            self.assertEqual((len(queued), [c.get("provider") for c in self.helium()]), (1, [None]), reply)
+            self.assertIn("2/2 models: gemini-helium $0.010,", log)
+
+    def test_a_queue_that_cost_nothing_leaves_two_purchases_at_full_price(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "helium" in body["model"]:
+                if "flex" in str(body.get("provider")):
+                    return 429, {"error": {"code": 429, "message": "no capacity"}}
+                if not cut:
+                    cut.append(1)
+                    return 200, {"cut": True, "choices": [{"finish_reason": None, "message": {"content": "The"}}]}
+        cut: list[int] = []
+        self.assertIn("2/2 models: gemini-helium $0.010,", self.one(trouble))
+        self.assertEqual((len(cut), len(self.helium())), (1, 1))
+
+    def test_a_free_refusal_at_full_price_does_not_replace_the_main_model(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "helium" in body["model"]:
+                asked.append("flex" in str(body.get("provider")))
+                if len(asked) == 1:                            # bought in the queue, and lost
+                    return 200, {"cut": True, "choices": [{"finish_reason": None, "message": {"content": "The"}}]}
+                if len(asked) == 2:
+                    return 503, {"error": {"code": 503, "message": "busy"}}
+        asked: list[bool] = []
+        self.assertIn("2/2 models: gemini-helium $0.010,", self.one(trouble))
+        self.assertEqual(asked, [True, False, False])
+
+    def test_an_error_counts_as_a_purchase_only_if_it_comes_late(self):
+        def error():
+            yield b": OPENROUTER PROCESSING\n\n"
+            time.sleep(0.4)
+            yield b'data: {"choices": [], "error": {"code": 502, "message": "lost"}}\n\n'
+
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "helium" in body["model"]:
+                asked.append("flex" in str(body.get("provider")))
+                return 200, error
+        # early: nothing is bought yet, the main model gets its two chances and then its substitute;
+        # late: bought twice, at a price that never came (5 cents each are counted), and no substitute
+        for early, times, end in ((20, [True, False, False], r"2/2 models: gemini-4-hydrogen .* \$0\.030"),
+                                  (0.2, [True, False], r"1/2 models: kimi.* \$0\.120")):
+            asked: list[bool] = []
+            with mock.patch.object(llm, "EARLY_SECONDS", early):
+                log = self.one(trouble)
+            self.assertEqual(asked, times)
+            self.assertRegex(log, end)
+
+    def test_an_unreadable_answer_from_the_queue_is_bought_once_more(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "helium" in body["model"]:
+                asked.append("flex" in str(body.get("provider")))
+                if cut and not asked[-1]:
+                    return 200, {"cut": True, "choices": [{"finish_reason": None, "message": {"content": "The"}}]}
+
+        def answer(body):
+            repair = "luna" in body["model"] and '"queries"' not in body["messages"][0]["content"]
+            lost = unreadable in str(body.get("provider")) + body["model"]
+            return "I cannot decide." if repair or lost else default_answer(body)
+        for unreadable, cut, end in (("flex", False, "2/2 models: gemini-helium $0.010,"),
+                                     ("helium", False, "1/2 models: kimi"), ("flex", True, "1/2 models: kimi")):
+            asked: list[bool] = []
+            log = self.one(trouble, answer=answer)
+            self.assertIn(end, log)
+            self.assertIn("note: gemini-helium (half price first): no JSON block", log)
+            self.assertEqual(asked, [True, False])             # never a third time
+
+    def test_the_queue_may_stay_silent_longer_than_another_call(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "flex" in str(body.get("provider")):
+                time.sleep(1.6)
+        self.start({SEASON: [question(1)]}, trouble=trouble)
+        self.bot.llm._silence = 1.0
+        self.assertIn("2/2 models: gemini-helium (half price first)", self.go())
+
+    def test_the_slow_queue_is_used_only_if_it_has_its_full_time(self):
+        self.one(now=NOON + timedelta(minutes=90))             # half an hour before the end
+        (call,) = self.helium()
+        self.assertTrue(call["tools"])                         # there is still time for research
+        self.assertIsNone(call.get("provider"))                # but not for the queue
 
     def test_answer_cut_in_the_middle_is_asked_again(self):
         cut = []
@@ -482,7 +601,8 @@ class Trouble(Case):
                 return 400, ["the options 0.123, 0.877 do not add up"]
         log = self.one(trouble)
         self.assertEqual(self.world.count["mc POST " + POST], 2)     # full comment, then one line
-        self.assertIn("refused a forecast", self.bot.alerts[0])
+        (alert,) = self.bot.alerts                                   # one problem, one alert
+        self.assertIn("refused a forecast", alert)
         self.assertNotIn("0.123", log)                               # Metaculus quotes the forecast back
         paid = len(self.world.calls)
         self.bot = self.again()
@@ -541,6 +661,7 @@ class Trouble(Case):
         self.assertEqual(len(self.world.calls), 3)
 
     def test_the_forecast_is_posted_even_if_the_question_cannot_be_read_again(self):
+        self.limits(POST_SECONDS=2.0)
         self.one(lambda s, m, path, b, n: (503, {}) if path == "/posts/9001/" else None)
         self.assertEqual(len(self.world.forecasts), 1)
 
@@ -548,7 +669,7 @@ class Trouble(Case):
         def trouble(service, method, path, body, count):
             if path == "/posts/" and count == 1:
                 return 400, {"detail": "no"}
-        self.start({SEASON: [question(1)], "minibench": [question(2)]}, trouble=trouble,
+        self.start({SEASON: [question(1)], PRACTICE: [question(2)]}, trouble=trouble,
                    now=datetime(2027, 1, 24, 11, tzinfo=timezone.utc))
         self.go()
         self.assertEqual((self.posted(), self.bot.failed), ([9002], 1))
@@ -682,9 +803,48 @@ class Trouble(Case):
         self.assertEqual(len(self.world.forecasts), config.BARE_QUESTIONS)
         self.assertTrue(any("web search" in a for a in self.bot.alerts))
 
+    def limits(self, **seconds):
+        for name, value in seconds.items():
+            self.addCleanup(setattr, config, name, getattr(config, name))
+            setattr(config, name, value)
+
+    def test_a_queue_that_is_too_slow_is_left_for_the_full_price(self):
+        def waiting():
+            for _ in range(20):
+                yield b": OPENROUTER PROCESSING\n\n"
+                time.sleep(0.2)
+
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "flex" in str(body.get("provider")):
+                queued.append(1)
+                return 200, waiting
+        queued: list[int] = []
+        self.limits(QUEUE_SECONDS=1.0)
+        log = self.one(trouble)
+        self.assertEqual((len(queued), [c.get("provider") for c in self.helium()]), (1, [None]))
+        self.assertIn("2/2 models: gemini-helium $0.010,", log)
+        self.assertRegex(log, r"note: gemini-helium \(half price first\): (no reply in time|answer too long)")
+        self.assertEqual(self.bot.state.weak, 0)
+
+    def test_research_cut_short_at_full_price_is_not_bought_again(self):
+        def waiting():
+            for _ in range(20):
+                yield b": OPENROUTER PROCESSING\n\n"
+                time.sleep(0.2)
+
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "gemini" in body["model"]:
+                asked.append((body["model"].split("/")[1], "flex" in str(body.get("provider"))))
+                return 200, waiting
+        asked: list[tuple[str, bool]] = []
+        self.limits(QUEUE_SECONDS=1.0, MODEL_CALL_SECONDS=1.0)
+        self.one(trouble)
+        self.assertEqual(asked, [("gemini-helium", True), ("gemini-helium", False)])     # and no substitute
+        self.assertEqual((len(self.world.forecasts), self.bot.state.weak), (1, 1))
+
     def test_near_the_deadline_the_slow_queue_is_not_used(self):
         self.one(now=NOON + timedelta(minutes=110))
-        self.assertFalse(any(c.get("service_tier") for c in self.world.calls))
+        self.assertFalse(any("flex" in str(c.get("provider")) or c.get("tools") for c in self.world.calls))
 
     def test_forecast_made_meanwhile_by_another_run(self):
         def answer(body):
@@ -744,19 +904,13 @@ class Trouble(Case):
     def test_a_stalled_model_does_not_block_the_bot(self):
         def trouble(service, method, path, body, count):
             if "chat" in path and "helium" in body["model"]:
-                time.sleep(3)
-        before = config.FLEX_SECONDS
-        config.FLEX_SECONDS = 1.2
-        try:
-            start = time.monotonic()
-            self.one(trouble)
-        finally:
-            config.FLEX_SECONDS = before
-        self.assertLess(time.monotonic() - start, 2.9)
+                time.sleep(8)
+        self.limits(QUEUE_SECONDS=1.0, MODEL_CALL_SECONDS=1.0)
+        start = time.monotonic()
+        log = self.one(trouble)
+        self.assertLess(time.monotonic() - start, 6)           # the queue, the full price, then the substitute
+        self.assertIn("2/2 models: gemini-4-hydrogen", log)
         self.assertEqual(len(self.world.forecasts), 1)
-        time.sleep(1.8)                                        # let the stalled calls reach the server
-        helium = [c for c in self.world.calls if "gemini" in c["model"]]
-        self.assertEqual(len(helium), 1)                       # research cut short is not bought again
 
 
 class Modes(Case):
@@ -778,16 +932,16 @@ class Modes(Case):
 
     def test_check_reads_the_two_tournaments(self):
         past = question(8, status="closed", spot_scoring_time="2027-02-01T12:00:00Z")
-        self.start({"minibench": [question(7), past, question(9, status="resolved")]},
+        self.start({PRACTICE: [question(7), past, question(9, status="resolved")]},
                    now=datetime(2027, 1, 12, tzinfo=timezone.utc))
         log = self.go("check")
-        self.assertIn("Practice round (minibench): 1 open question(s) readable", log)
+        self.assertIn(f"Practice round ({PRACTICE}): 1 open question(s) readable", log)
         self.assertIn("opened 01 Feb 2027 10:00, counts until 01 Feb 2027 13:00, closes 01 Feb 2027 13:00 UTC", log)
         self.assertIn("1 past question(s) counted for 120 minutes, open for 180", log)
         self.assertIn("1 past question(s) counted for 180 minutes, open for 180", log)
         del self.world.posts[SEASON]
         self.assertIn("not visible yet", self.go("check"))
-        del self.world.posts["minibench"]
+        del self.world.posts[PRACTICE]
         self.assertEqual(self.whole("check")[0], 1)
 
     def test_a_human_token_is_caught_before_paying(self):
@@ -827,6 +981,31 @@ class Modes(Case):
         with self.assertRaisesRegex(program.Setup, "METACULUS_TOKEN"):
             self.go("check")
 
+    def test_price_mode_makes_one_short_search_in_the_queue_and_shows_the_bill(self):
+        self.start({SEASON: [question(1)], config.TEST_AREA: [question(2)]})
+        log = self.go("price")
+        (call,) = self.world.calls
+        self.assertEqual(call["provider"], config.FULL.forecasters[0].half_price)
+        self.assertEqual([tool["parameters"]["max_uses"] for tool in call["tools"]], [1])
+        self.assertEqual((call["max_tokens"], call["reasoning"]["effort"]), (4000, "low"))
+        self.assertEqual(call["stop_server_tools_when"], [{"type": "step_count_is", "step_count": 3}])
+        self.assertIn('google/gemini-helium: $0.0100 for {"cost": 0.01, "server_tool_use_details"', log)
+        self.assertEqual(self.world.forecasts, [])
+        self.world.key["limit_remaining"] = 0.05
+        with self.assertRaisesRegex(program.Setup, "not enough money"):
+            self.go("price")
+        self.assertEqual(self.whole("price")[0], 1)
+        self.assertEqual(len(self.world.calls), 1)
+
+    def test_price_mode_never_buys_twice(self):
+        def trouble(service, method, path, body, count):
+            if "chat" in path:
+                asked.append(body["model"])
+                return 200, {"cut": True, "choices": [{"finish_reason": None, "message": {"content": "The"}}]}
+        asked: list[str] = []
+        self.start(trouble=trouble)
+        self.assertEqual((self.whole("price")[0], asked), (1, ["google/gemini-helium"]))
+
     def test_test_mode_takes_one_question_of_each_type(self):
         self.start({config.TEST_AREA: json.loads(json.dumps(ALL)) + [question(5), question(6, "numeric")]})
         self.go("test")
@@ -840,16 +1019,16 @@ class Modes(Case):
             time.sleep(4)
 
         def trouble(service, method, path, body, count):
-            if "chat" in path and "helium" in body["model"]:
+            if "chat" in path and "flex" in str(body.get("provider")):
                 return 200, slow
         self.start({SEASON: [question(1)]}, trouble=trouble)
-        before = config.FLEX_SECONDS
-        config.FLEX_SECONDS = 2.0
+        before = config.QUEUE_SECONDS
+        config.QUEUE_SECONDS = 2.0
         try:
             start = time.monotonic()
             self.go()
         finally:
-            config.FLEX_SECONDS = before
+            config.QUEUE_SECONDS = before
         self.assertLess(time.monotonic() - start, 3.2)
         self.assertEqual(len(self.world.forecasts), 1)
 
@@ -859,17 +1038,17 @@ class Modes(Case):
             yield b""
 
         def trouble(service, method, path, body, count):
-            if "chat" in path and "helium" in body["model"]:
+            if "chat" in path and "flex" in str(body.get("provider")):
                 time.sleep(1.6)
                 return 200, nothing
         self.start({SEASON: [question(1)]}, trouble=trouble)
-        before = config.FLEX_SECONDS
-        config.FLEX_SECONDS = 2.0
+        before = config.QUEUE_SECONDS
+        config.QUEUE_SECONDS = 2.0
         try:
             start = time.monotonic()
             self.go()
         finally:
-            config.FLEX_SECONDS = before
+            config.QUEUE_SECONDS = before
         self.assertLess(time.monotonic() - start, 3.2)
 
     def test_a_silent_model_is_not_asked_the_same_twice(self):
