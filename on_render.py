@@ -191,8 +191,8 @@ def main(memory: Memory | None = None, program=bot.main, now: float | None = Non
     for text in problems + reminders:
         print(f"{'TO THE OWNER' if text in new else 'Already told, or told later'}: {text}")
     if problems:
-        print("After a correction: Deploys > Manual Build, then Trigger Run, and read the log of that run. "
-              "A problem already told does not make a run fail again on the same day.")
+        print("After a correction: Deploys > Manual Build, then Trigger Run if no run is going (it would be cancelled), "
+              "and read the log of the new run. A problem already told does not make a run fail again on the same day.")
     return 1 if new else 0
 
 

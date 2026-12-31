@@ -45,7 +45,8 @@ lost in calls that failed.
 - The log of each run is public on GitHub. It shows the cost and the state of each question, never a forecast, a
   model's answer or a key.
 - If something needs attention (key refused, budget used up, question missed, AI model or search out of order, prices
-  20% above the table), the owner receives an e-mail: from GitHub, where the bot opens an issue, or from Render.
+  20% above the table, five days of the season without any forecast), the owner receives an e-mail: from GitHub, where the
+  bot opens an issue, or from Render.
 - From 22 to 31 January, the owner is also told if the money on the key cannot pay for the whole season (less than
   $18, with the cheapest models). **Raise it by 23 January 2027**: buy the credits first, then raise the limit of the
   *same* key ($50 at most). A new key would have to be given to the bot as well.
@@ -77,7 +78,8 @@ and run **Forecast** once: GitHub may start **Restart** only two or three times 
 
 **Once a week**, open the *Actions* tab. The newest run of **Forecast** must be less than four hours old and not
 skipped, and **Restart** must not be marked as disabled. Otherwise enable **Restart**, then run **Forecast** once. This is
-the only check that does not depend on GitHub Actions itself.
+the only check that does not depend on GitHub Actions itself. The line `So far` of each log counts the forecasts posted and
+the questions missed since the date it gives: the count starts again each time **Restart** has to start the bot.
 
 **Twice during the season, around 20 February and around 10 April**, make any small commit, for example a word in this
 file. GitHub disables **Restart** in a public repository after 60 days without a commit.
@@ -133,9 +135,12 @@ by Render or by the 90-minute limit of the bot. There is nothing to do then: the
 the same day end like this, something stops every run: read the last lines of the log. Render keeps the logs for 7 days.
 
 **Once a week**, open the page *Runs*: the newest run must have started less than two hours ago. The log of the newest
-finished run must begin with `Mode: run` and hold no line with `TO THE OWNER` or `Already told`. During the season, the
-page of the bot on Metaculus must show forecasts made this week. No e-mail comes if Render stops starting the runs, so
-this is the only check of that.
+finished run must begin with `Mode: run` and hold no line with `TO THE OWNER` or `Already told`. From the first day of the
+practice round, it ends with a line `So far`: the forecasts posted and the questions missed since the start (the season
+starts from zero again), and the time of the last forecast, which must be less than five days old during the season. In a
+practice round, most questions open during the first days. If the date after `since` is later than the first day, the
+memory was erased on that day and the count started again. The forecasts of a run that was cut short are not counted. No
+e-mail comes if Render stops starting the runs, so this is the only check of that.
 
 **To stop the bot**, set `BOT_MODE` to `off` (*Save and apply on next run*), or suspend the cron job. After 3 May 2027,
 delete it: Render charges for it every month.

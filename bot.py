@@ -34,6 +34,13 @@ class Setup(Exception):
     """Something the owner has to fix."""
 
 
+def figures(value, many: int) -> list | None:
+    """Numbers kept by the last run, or None if they are damaged."""
+    good = isinstance(value, list) and len(value) == many \
+        and all(isinstance(v, (int, float)) and 0 <= v < 1e11 for v in value)
+    return value if good else None
+
+
 class State:
     """The little that one run tells the next one. Losing it is harmless."""
 
@@ -50,13 +57,20 @@ class State:
         self.told = [t for t in told if isinstance(t, int)] if isinstance(told, list) else []
         self.down, self.weak, self.bare, self.slow = (
             data[k] if isinstance(data.get(k), int) else 0 for k in ("down", "weak", "bare", "slow"))
-        bill = data.get("bill")            # questions, dollars paid, dollars planned
-        self.bill = bill if isinstance(bill, list) and len(bill) == 3 \
-            and all(isinstance(v, (int, float)) for v in bill) else [0, 0.0, 0.0]
+        # questions, dollars paid, dollars planned
+        self.bill = figures(data.get("bill"), 3) or [0, 0.0, 0.0]
+        # forecasts posted, questions missed, start of the count, last forecast (times in seconds)
+        self.total = figures(data.get("total"), 4) or [0, 0, 0, 0]
 
     def text(self) -> str:
-        return json.dumps({"tries": dict(list(self.tries.items())[-200:]), "told": self.told[-200:], "down": self.down,
-                           "weak": self.weak, "bare": self.bare, "slow": self.slow, "bill": self.bill})
+        return json.dumps({"tries": dict(list(self.tries.items())[-200:]), "told": self.told[-1000:], "down": self.down,
+                           "weak": self.weak, "bare": self.bare, "slow": self.slow, "bill": self.bill, "total": self.total})
+
+    def so_far(self) -> str:
+        """One line to see in a few seconds whether the bot does its work."""
+        posted, missed, *times = self.total
+        since, last = (f"{datetime.fromtimestamp(t, timezone.utc):%d %b %H:%M}" for t in times)
+        return f"So far, since {since} UTC: {posted} posted, {missed} missed, last forecast " + (last if times[1] else "none")
 
     def try_queue(self) -> bool:
         """Ask the half-price queue? Not while it only wastes time and money, except once in a while, to see."""
@@ -206,6 +220,8 @@ class Bot:
             bill = [number + 1, paid + result.cost, planned + tier.expected_cost]
             due = bill[0] >= config.PRICE_QUESTIONS
             self.state.bill = [0, 0.0, 0.0] if due else bill
+            self.state.total[0] += 1
+            self.state.total[3] = int(self.clock().timestamp())
         self.say(f"{q.url} posted | {q.kind} | {tier.name} | {len(result.models)}/{result.asked} models: "
                  f"{', '.join(result.models)} | {result.searches} searches | ${result.cost:.3f} | "
                  f"{time.monotonic() - start:.0f} s")
@@ -357,6 +373,9 @@ class Bot:
         if timedelta(days=-3) <= now - config.SEASON.first_day < timedelta(days=7) \
                 and left < budget.questions_to_come(now) * config.MINIMAL.expected_cost:
             self.alert("the OpenRouter key cannot pay for the whole season: buy credits, then raise its limit")
+        for tournament in active:          # the season is counted apart from the practice round
+            if self.state.total[2] < tournament.first_day.timestamp() <= now.timestamp():
+                self.state.total = [0, 0, int(now.timestamp()), 0]
         for tournament in active:
             try:
                 self.tournament(tournament, now)
@@ -368,6 +387,11 @@ class Bot:
             left, after = self.money()
             self.say(f"Money: ${after - used:.3f} spent by this run for ${self.planned:.3f} expected, "
                      f"${left:.2f} left")
+        # Whatever the reason, known or not, a season without forecasts must be told. (In the second week of a
+        # practice round, it is normal.)
+        quiet = int(now.timestamp() - max(self.state.total[2:])) // 86400
+        if now >= config.SEASON.first_day and quiet > 0 and quiet % config.QUIET_DAYS == 0:
+            self.alert(f"no forecast for {quiet} days: has the tournament no open question, or another name?")
 
     def tournament(self, tournament: config.Tournament, now: datetime) -> None:
         practice = tournament is config.PRACTICE
@@ -397,23 +421,24 @@ class Bot:
             self.missed(tournament, now)
 
     def missed(self, tournament: config.Tournament, now: datetime) -> None:
-        """Warn once about each question that closed in the last day without a forecast."""
-        if tournament is config.PRACTICE:
-            left, used = self.money()
-            if budget.choose_tier(now, left, used, True) is None:
-                return                     # its money is used up, as planned
-        lost = []
+        """Count each question that closed without a forecast since the count began, and warn once."""
+        planned = False
+        if tournament is config.PRACTICE:  # once its money is used up, as planned: count, but do not warn
+            planned = budget.choose_tier(now, *self.money(), True) is None
+        counted = max(timedelta(days=1), now - datetime.fromtimestamp(self.state.total[2], timezone.utc))
+        lost = {}                          # by number: a question may close between two lists
         for status in ("open", "closed", "resolved"):   # scoring can end before the question closes
             for q in map(parse_post, self.metaculus.posts([tournament.slug], status, most=100)):
-                if (q and q.deadline and timedelta(0) <= now - q.deadline < timedelta(days=1)
+                if (q and q.deadline and timedelta(0) <= now - q.deadline < counted
                         and q.opened and q.opened >= tournament.first_day
                         and not q.already_forecast and q.post_id not in self.state.told):
-                    lost.append(q)
-        for q in lost:
-            self.state.told.append(q.post_id)
-            self.say(f"{q.url} closed without a forecast")
-        if lost:
-            self.alert("closed without a forecast: " + ", ".join(q.url for q in lost[:10]))
+                    lost[q.post_id] = q.url
+        self.state.total[1] += len(lost)
+        self.state.told += lost
+        for url in lost.values():
+            self.say(f"{url} closed without a forecast")
+        if lost and not planned:
+            self.alert("closed without a forecast: " + ", ".join(list(lost.values())[:10]))
 
     def each(self, questions: list[Question], handle) -> None:
         errors = []
@@ -432,6 +457,8 @@ class Bot:
         if self.state.down >= config.OUTAGE_RUNS:
             self.alert("Metaculus or OpenRouter has not answered properly for several runs in a row")
         self.say(f"Done: {self.posted} posted, {self.failed} failed.")
+        if self.state.total[2]:            # nothing to count before the first tournament
+            self.say(self.state.so_far())
         with open(STATE_FILE, "w", encoding="utf-8") as file:
             file.write(self.state.text())
         if self.alerts:
