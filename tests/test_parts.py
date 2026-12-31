@@ -246,10 +246,13 @@ class Budget(unittest.TestCase):
     def test_time_limits_fit_together(self):
         # a question gets 5/6 of its time for research: the free sources, then the slow queue, then the full price
         self.assertGreaterEqual(config.QUESTION_SECONDS * 5 / 6,
-                                config.SOURCES_SECONDS + config.QUEUE_SECONDS + config.AFTER_QUEUE_SECONDS)
-        # the longest answer has the time to arrive, even at 30 tokens per second
+                                config.SOURCES_SECONDS + config.QUEUE_SECONDS + 5 * 60)
+        # the longest answer has the time to arrive, even at 30 tokens per second, and is not cut: on 30 December
+        # 2026, Helium needed 12,165 tokens for one question out of four, and DeepSeek was cut at 16,000
+        needed = {"google/gemini-helium": 12165, "deepseek/deepseek-v4.1-flash-1214": 16000}
         for member in (m for tier in config.TIERS for m in tier.forecasters):
             self.assertLess(member.max_tokens / 30, min(config.MODEL_CALL_SECONDS, config.QUEUE_SECONDS))
+            self.assertGreater(member.max_tokens, 1.5 * needed.get(member.model, 0))
         # the last question started must end, and be posted, before the run is stopped after 90 minutes
         self.assertLess(config.RUN_SECONDS + config.QUESTION_SECONDS, config.JOB_SECONDS)
         self.assertLess(config.JOB_SECONDS, 90 * 60)

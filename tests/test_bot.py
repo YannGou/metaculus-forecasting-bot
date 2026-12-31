@@ -411,7 +411,9 @@ class Trouble(Case):
                     cut.append(1)
                     return 200, {"cut": True, "choices": [{"finish_reason": None, "message": {"content": "The"}}]}
         cut: list[int] = []
-        self.assertIn("2/2 models: gemini-helium $0.010,", self.one(trouble))
+        log = self.one(trouble)
+        self.assertRegex(log, r"2/2 models: gemini-helium \$0\.010,.* \$0\.120 ")        # the lost one is counted
+        self.assertIn("note: gemini-helium: a first answer was cut (about $0.09 lost)", log)
         self.assertEqual((len(cut), len(self.helium())), (1, 1))
 
     def test_a_free_refusal_at_full_price_does_not_replace_the_main_model(self):
@@ -437,9 +439,10 @@ class Trouble(Case):
                 asked.append("flex" in str(body.get("provider")))
                 return 200, error
         # early: nothing is bought yet, the main model gets its two chances and then its substitute;
-        # late: bought twice, at a price that never came (5 cents each are counted), and no substitute
+        # late: bought twice, at a price that never came (9 cents each are counted), and no substitute
         for early, times, end in ((20, [True, False, False], r"2/2 models: gemini-4-hydrogen .* \$0\.030"),
-                                  (0.2, [True, False], r"1/2 models: kimi.* \$0\.120")):
+                                  (0.2, [True, False], r"1/2 models: kimi.* \$0\.200(.|\n)*"
+                                   r"price first\): 502 lost \(about \$0\.09 lost\)")):
             asked: list[bool] = []
             with mock.patch.object(llm, "EARLY_SECONDS", early):
                 log = self.one(trouble)
@@ -473,11 +476,79 @@ class Trouble(Case):
         self.bot.llm._silence = 1.0
         self.assertIn("2/2 models: gemini-helium (half price first)", self.go())
 
-    def test_the_slow_queue_is_used_only_if_it_has_its_full_time(self):
-        self.one(now=NOON + timedelta(minutes=90))             # half an hour before the end
-        (call,) = self.helium()
-        self.assertTrue(call["tools"])                         # there is still time for research
-        self.assertIsNone(call.get("provider"))                # but not for the queue
+    def test_the_slow_queue_is_used_only_if_everything_after_it_has_its_time(self):
+        # the queue, then the full price, then a Metaculus that is down: 65 minutes
+        for minutes_left, queued in ((66, True), (64, False), (30, False)):
+            self.one(now=NOON + timedelta(minutes=120 - minutes_left))
+            (call,) = self.helium()
+            self.assertTrue(call["tools"])                     # there is time for research in all cases
+            self.assertEqual("flex" in str(call.get("provider")), queued, minutes_left)
+
+    def test_a_queue_that_stays_too_slow_is_left_and_tried_again_for_one_question_in_ten(self):
+        def waiting():
+            for _ in range(20):
+                yield b": OPENROUTER PROCESSING\n\n"
+                time.sleep(0.2)
+
+        def trouble(service, method, path, body, count):
+            if "chat" in path and "flex" in str(body.get("provider")):
+                queued.append(1)
+                if slow:
+                    return 200, waiting
+
+        def go(first, last, **key):
+            self.world.posts[SEASON] = [question(i) for i in range(first, last + 1)]
+            self.world.key.update(key)
+            self.out.truncate(0)
+            self.bot = self.again()                            # what a run learns must reach the next one
+            log = self.go()
+            self.assertEqual(log.count(" posted | "), last + 1 - first, log)
+            before, queued[:] = len(queued), []
+            return before, log.count("not in the queue, too slow lately"), self.bot.state.slow
+        queued: list[int] = []
+        slow = True
+        self.start(trouble=trouble)
+        self.limits(QUEUE_SECONDS=3.0)
+        self.assertEqual(go(1, 5), (5, 0, 3))                  # five at the same time: all lost
+        self.assertEqual(go(6, 11), (0, 6, 9))                 # at full price at once
+        self.assertEqual(go(12, 12), (1, 0, 10))               # one to see: still too slow
+        self.assertEqual(go(13, 13, limit_remaining=15.0), (0, 0, 10))     # a cheap question says nothing...
+        self.bot.clock = lambda: NOON + timedelta(minutes=56)
+        self.assertEqual(go(13, 13, limit_remaining=42.0), (0, 0, 10))     # ... nor does a late one
+        self.bot.clock = lambda: NOON
+        self.assertEqual(go(14, 22), (0, 9, 19))
+        slow = False
+        self.limits(QUEUE_SECONDS=60.0)
+        self.assertEqual(go(23, 23), (1, 0, 0))                # it answers again
+        self.assertEqual(go(24, 25), (2, 0, 0))
+
+    def test_the_queue_is_left_only_if_it_wastes_time_or_money(self):
+        cut = {"cut": True, "choices": [{"finish_reason": None, "message": {"content": "The ev"}}]}
+        full = 429, {"error": {"code": 429, "message": "no capacity"}}
+        for reply, wait, waste in (((200, cut), 0, 1), (full, 0, 0), (full, 0.6, 1), (None, 1.6, 1), (None, 0, 0)):
+            def trouble(service, method, path, body, count, reply=reply, wait=wait):
+                if "chat" in path and "flex" in str(body.get("provider")):
+                    time.sleep(wait)
+                    return reply
+            self.limits(QUEUE_SECONDS=1.0 if wait else 60.0)
+            self.assertIn("2/2 models: gemini-helium", self.one(trouble))
+            self.assertEqual(self.bot.state.slow, waste, (reply, wait))
+        twice = 200, {"choices": [{"finish_reason": "stop", "message": {"content": "I cannot decide."}}],
+                      "usage": {"cost": 0.09}}
+        log = self.one(lambda s, m, path, b, n: twice if "chat" in path and "flex" in str(b.get("provider"))
+                       or "chat" in path and "luna" in b["model"] else None)
+        self.assertEqual(self.bot.state.slow, 1)               # unreadable, and paid for
+        self.assertIn("(half price first): no JSON block", log)
+        self.assertIn("(about $0.09 lost)", log)
+        self.one(lambda s, m, path, b, n: (400, ["no"]) if path == POST else
+                 (200, cut) if "chat" in path and "flex" in str(b.get("provider")) else None)
+        self.assertEqual((self.bot.posted, self.bot.state.slow), (0, 1))   # even if nothing could be posted
+
+    def test_only_losses_in_a_row_make_the_bot_leave_the_queue(self):
+        state = program.State()
+        for answered, slow in ((False, 1), (False, 2), (True, 0), (False, 1), (None, 1)):
+            state.queue_did(answered)
+            self.assertEqual((state.slow, state.try_queue()), (slow, True))
 
     def test_answer_cut_in_the_middle_is_asked_again(self):
         cut = []
@@ -972,9 +1043,18 @@ class Modes(Case):
             self.assertEqual((code, bool(alert)), (1, True), status)
 
     def test_a_damaged_state_is_ignored(self):
-        for text in ("", "{", "[]", "3", '{"tries": 3, "told": "x", "down": null}', '{"tries": {"1": "a"}}'):
+        for text in ("", "{", "[]", "3", '{"tries": 3, "told": "x", "down": null}', '{"tries": {"1": "a"}}',
+                     '{"bill": 3, "slow": "x"}', '{"bill": [1, 2]}', '{"bill": ["a", 1, 2]}', '{"bill": [1, null, 2]}'):
             state = program.State(text)
-            self.assertEqual((state.tries, state.told, state.down), ({}, [], 0), text)
+            self.assertEqual((state.tries, state.told, state.down, state.slow, state.bill),
+                             ({}, [], 0, 0, [0, 0.0, 0.0]), text)
+
+    def test_the_log_appears_line_by_line(self):
+        self.start()
+        with mock.patch("builtins.print") as printed:          # a run that is killed must leave its last lines
+            self.bot.say("one line")
+        self.assertTrue(printed.call_args.kwargs.get("flush"))
+        self.assertIn("/questions/9001/ started | economy\n", self.go())
 
     def test_check_refuses_a_wrong_token(self):
         self.start({config.TEST_AREA: []}, token="wrong")
@@ -1076,8 +1156,8 @@ class Modes(Case):
 
     def test_test_mode_needs_a_little_money(self):
         self.start({config.TEST_AREA: [question(1)]})
-        self.world.key.update(limit=10, limit_remaining=0.5)
-        with self.assertRaisesRegex(program.Setup, "at least"):
+        self.world.key.update(limit=10, limit_remaining=1.20)  # the four questions can cost that much
+        with self.assertRaisesRegex(program.Setup, r"at least \$1\.25"):
             self.go("test")
 
     def test_test_mode_can_be_repeated(self):
