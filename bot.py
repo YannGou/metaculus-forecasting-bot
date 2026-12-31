@@ -2,6 +2,7 @@
 """Forecasting bot for the Metaculus FutureEval tournaments.
 
     python3 bot.py check     verify the two keys; sends no forecast and spends nothing
+    python3 bot.py price     one short web search by the main model (2 or 3 cents), to read its real price
     python3 bot.py test      forecast one question of each type in the unscored testing area
     python3 bot.py run       forecast every open tournament question not forecast yet
 
@@ -22,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from forecaster import answers, budget, config, pipeline
-from forecaster.llm import BadKey, ModelError, OpenRouter, OutOfMoney
+from forecaster.llm import BadKey, ModelError, OpenRouter, OutOfMoney, search_tool
 from forecaster.metaculus import TYPES, Metaculus, MetaculusError, Question, parse_post, supported
 
 ALERT_FILE = "alert.txt"                   # the workflow turns this file into a GitHub issue
@@ -49,10 +50,13 @@ class State:
         self.told = [t for t in told if isinstance(t, int)] if isinstance(told, list) else []
         self.down, self.weak, self.bare = (
             data[k] if isinstance(data.get(k), int) else 0 for k in ("down", "weak", "bare"))
+        bill = data.get("bill")            # questions, dollars paid, dollars planned
+        self.bill = bill if isinstance(bill, list) and len(bill) == 3 \
+            and all(isinstance(v, (int, float)) for v in bill) else [0, 0.0, 0.0]
 
     def text(self) -> str:
         return json.dumps({"tries": dict(list(self.tries.items())[-200:]), "told": self.told[-200:],
-                           "down": self.down, "weak": self.weak, "bare": self.bare})
+                           "down": self.down, "weak": self.weak, "bare": self.bare, "bill": self.bill})
 
 
 class Bot:
@@ -176,6 +180,10 @@ class Bot:
             self.state.tries.pop(str(q.post_id), None)
             self.state.weak = self.state.weak + 1 if result.weak else 0
             self.state.bare = self.state.bare + 1 if result.bare else 0
+            number, paid, planned = self.state.bill
+            bill = [number + 1, paid + result.cost, planned + tier.expected_cost]
+            due = bill[0] >= config.PRICE_QUESTIONS
+            self.state.bill = [0, 0.0, 0.0] if due else bill
         self.say(f"{q.url} posted | {q.kind} | {tier.name} | {len(result.models)}/{result.asked} models: "
                  f"{', '.join(result.models)} | {result.searches} searches | ${result.cost:.3f} | "
                  f"{time.monotonic() - start:.0f} s")
@@ -185,6 +193,9 @@ class Bot:
             self.alert("the main AI model has not answered for several questions in a row")
         if self.state.bare >= config.BARE_QUESTIONS:
             self.alert("web search has not worked for several questions in a row")
+        if due and bill[1] > config.PRICE_LIMIT * bill[2]:
+            self.alert(f"the AI models cost more than planned: ${bill[1]:.2f} for {bill[0]} questions "
+                       f"instead of ${bill[2]:.2f}")
 
     def lost(self, q: Question, error: Exception, trial: bool) -> None:
         """No forecast for this question: remember what was paid, so as not to pay for ever."""
@@ -206,7 +217,7 @@ class Bot:
                 more = config.PAID_TRIES if refused and error.status == 400 else 1
                 self.state.tries[key] = self.state.tries.get(key, 0) + more
                 given_up = self.state.tries[key] >= config.PAID_TRIES
-            if given_up and not trial:
+            if given_up and not trial and not refused:     # a refusal has its own alert, just above
                 self.alert(f"a question is given up after {config.PAID_TRIES} paid failures: {q.url}")
         if not trial and q.seconds_left(self.clock()) < 45 * 60:
             self.alert(f"a question is about to close without a forecast: {q.url}")
@@ -280,6 +291,18 @@ class Bot:
                          round((q.closes - q.opened).total_seconds() / 60)) for q in past)
         for (counted, until), number in spans.most_common(5):
             self.say(f"   {number} past question(s) counted for {counted} minutes, open for {until}")
+
+    def price(self) -> None:
+        """The main model searches once, in its half-price queue. The bill and the amount of text tell the price."""
+        if self.money()[0] < config.STOP_BELOW_USD:
+            raise Setup("not enough money left on the OpenRouter key")
+        member = config.FULL.forecasters[0]
+        reply = self.llm.ask(
+            member.model, "Who received the latest Nobel Peace Prize? Search the web once, then answer in one sentence.",
+            max_tokens=4000, effort="low", tools=[search_tool(member.engine, 1)], provider=member.half_price,
+            stop_tools_when=[{"type": "step_count_is", "step_count": 3}],
+            seconds=config.QUEUE_SECONDS, silence=config.QUEUE_SECONDS, buys=1)
+        self.say(f"{member.model}: ${reply.cost:.4f} for {json.dumps(reply.usage)}")
 
     def test(self) -> None:
         self.account()
@@ -404,7 +427,7 @@ def hide(error: Exception) -> str:
 
 def main(argv: list[str], bot: Bot | None = None) -> int:
     mode = argv[1] if len(argv) == 2 else ""
-    if mode not in ("check", "test", "run"):
+    if mode not in ("check", "price", "test", "run"):
         print(__doc__)
         return 2
     keys = {name: os.environ.get(name, "").strip() for name in ("METACULUS_TOKEN", "OPENROUTER_API_KEY")}

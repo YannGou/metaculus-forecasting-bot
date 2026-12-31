@@ -11,6 +11,7 @@ Environment variables of the cron job (*Save only* does not apply a change: see 
     BOT_MODE              off     nothing (this is the default)
                           alarm   fail on purpose, to see whether Render's e-mail arrives
                           check   verify the two keys; spends nothing
+                          price   one short search by the main model, once a day at most (2 or 3 cents)
                           test    forecast one unscored question of each type, once a day at most
                           run     forecast the open questions
     METACULUS_TOKEN       the token of the bot account
@@ -44,7 +45,7 @@ DAY = 24 * 3600
 LIMIT_SECONDS = 90 * 60                    # the bot stops itself long before; this is for a run that hangs
 FAILURES_IN_A_ROW = 3                      # one failed run may be bad luck
 MAIL_HOUR = 8                              # UTC, for the days when nothing can be remembered
-MODES = ("off", "alarm", "check", "test", "run")
+MODES = ("off", "alarm", "check", "price", "test", "run")
 MEMORY = "the memory of the bot (Key Value instance, MEMORY_URL)"
 
 
@@ -52,8 +53,11 @@ class Memory:
     """The few commands of the Redis protocol that are needed."""
 
     def __init__(self, url: str, pause: float = 5) -> None:
-        where = urlsplit(url)
-        self.address = where.hostname or "", where.port or 6379
+        try:
+            where = urlsplit(url)
+            self.address = where.hostname or "", where.port or 6379
+        except ValueError:                 # mistyped: the same as a memory that does not answer
+            self.address = "", 0
         self.pause = pause
 
     def ask(self, *words: str) -> str | None:
@@ -84,11 +88,14 @@ class Memory:
         raise OSError("unexpected answer from the memory")
 
     def load(self) -> dict:
+        """What the last run kept, or nothing if it is damaged: that must not stop the runs."""
+        text = self.ask("GET", "bot") or "{}"
         try:
-            data = json.loads(self.ask("GET", "bot") or "{}")
-        except ValueError:
-            data = {}
-        return data if isinstance(data, dict) else {}
+            data = json.loads(text)
+            return {"state": data.get("state", "").replace("\0", ""), "failures": int(data.get("failures", 0)),
+                    "mailed": {what: float(when) for what, when in data.get("mailed", {}).items()}}
+        except (AttributeError, OverflowError, TypeError, ValueError):
+            return {}
 
     def save(self, data: dict) -> None:
         self.ask("SET", "bot", json.dumps(data))
@@ -102,8 +109,11 @@ class Memory:
 
 
 def kind(text: str) -> str:
-    """A problem without its links and numbers: ten missed questions are one problem, told once a day."""
-    return re.split(r"https?:|\d", text)[0]
+    """A problem without its links, amounts and post numbers: ten missed questions are one problem, told once a day.
+
+    Error codes stay: one forecast refused (400) and then all of them (403) are two problems.
+    """
+    return re.split(r"https?:|\$|\d{4}", text)[0]
 
 
 def read(name: str) -> str:
@@ -150,22 +160,22 @@ def main(memory: Memory | None = None, program=bot.main, now: float | None = Non
     elif mode == "check":
         if attempt(program, "check"):
             problems.append("the check found a problem")
-    elif mode == "test":                   # it is paid: without memory, the timer could start it for ever
-        if not memory.first_today("test"):
-            print("The test is not started: it needs the memory, and runs once a day at most.")
+    elif mode in ("price", "test"):        # paid: without memory, the timer could start them for ever
+        if not memory.first_today(mode):
+            print(f"Mode {mode} is not started: it needs the memory, and runs once a day at most.")
             idle = True
-        elif attempt(program, "test"):
-            problems.append("the test found a problem")
+        elif attempt(program, mode):
+            problems.append(f"the mode {mode} found a problem")
     elif mode == "alarm":
         problems.append("this is only a test of the alarm")
     elif mode != "off":
         problems.append(f"BOT_MODE must be one of: {', '.join(MODES)}")
-    if mode in ("check", "test") and (idle or config.PRACTICE.first_day <= today and not over):
+    if mode in ("check", "price", "test") and (idle or config.PRACTICE.first_day <= today and not over):
         reminders.append(f"BOT_MODE is still {mode}: no question of the tournament is forecast")
     if over:
         reminders.append("the season is over: delete this cron job, Render charges for it every month")
 
-    mailed = {text: when for text, when in past.get("mailed", {}).items() if now - when < DAY}
+    mailed = {text: when for text, when in past.get("mailed", {}).items() if 0 <= now - when < DAY}
     new = [text for text in problems + reminders if kind(text) not in mailed]
     try:
         if not known:                      # never replace a content that could not be read
@@ -187,6 +197,7 @@ def main(memory: Memory | None = None, program=bot.main, now: float | None = Non
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(line_buffering=True)    # a run cut short must still show what it was doing
     os.chdir(tempfile.mkdtemp())           # for the files of the bot
     watchdog = threading.Timer(LIMIT_SECONDS, os._exit, (1,))
     watchdog.daemon = True
