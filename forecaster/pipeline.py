@@ -25,15 +25,18 @@ class Result:
     searches: int
     weak: bool                             # the main model of the tier did not answer
     bare: bool                             # research was planned, but nobody could search
+    queue: bool | None                     # the half-price queue: gave the answer, wasted time or money, or neither
     problems: list[str] = field(default_factory=list)
 
 
 class Purse:
     """What one question has used so far; refuses new research beyond its money or its time."""
 
-    def __init__(self, llm: OpenRouter, seconds: float) -> None:
+    def __init__(self, llm: OpenRouter, seconds: float, may_queue: bool) -> None:
         self.llm = llm
         self.until = time.monotonic() + seconds
+        self.may_queue = may_queue          # is it reasonable to ask the half-price queue?
+        self.queue: bool | None = None      # what it did (see Result)
         self.cost = 0.0
         self.searches = 0
         self._lock = threading.Lock()
@@ -41,7 +44,8 @@ class Purse:
     def left(self) -> float:
         return self.until - time.monotonic()
 
-    def ask(self, model: str, prompt: str, seconds: float | None = None, **options) -> Reply:
+    def ask(self, model: str, prompt: str, seconds: float | None = None, worth: float = 0.0, **options) -> Reply:
+        """`worth`: dollars to count for each call that is cut, and probably billed, before its price arrives."""
         # The ceiling stops research only: a plain call costs little and can still save the question.
         if options.get("tools") and self.cost >= config.QUESTION_CAP_USD:
             raise ModelError("ceiling of this question reached")
@@ -51,17 +55,16 @@ class Purse:
         try:
             reply = self.llm.ask(model, prompt, seconds=seconds, **options)
         except ModelError as error:
-            self._count(error, options)
+            self._count(error, worth)
             raise
-        self._count(reply, options)
+        self._count(reply, worth)
         with self._lock:
             self.searches += reply.searches
         return reply
 
-    def _count(self, call: Reply | ModelError, options: dict) -> None:
-        """Research cut before its price arrived is probably billed: count a likely amount."""
+    def _count(self, call: Reply | ModelError, worth: float) -> None:
         with self._lock:
-            self.cost += call.cost + (config.UNPRICED_USD * call.unpriced if options.get("tools") else 0.0)
+            self.cost += call.cost + worth * call.unpriced
 
 
 def said(error: Exception) -> str:
@@ -111,6 +114,7 @@ def opinion(q: Question, purse: Purse, member: Forecaster, extra: str, now: date
     Returns the opinion, whether it comes from the chosen model, and what went wrong before.
     """
     options: dict = {"max_tokens": member.max_tokens, "effort": member.effort}
+    worth = member.max_cost if research else 0.0
     if research:
         prompt = prompts.forecast(q, now, extra, member.searches, member.pages)
         options["tools"] = [search_tool(member.engine, member.searches), fetch_tool(member.pages)]
@@ -120,7 +124,7 @@ def opinion(q: Question, purse: Purse, member: Forecaster, extra: str, now: date
     else:
         prompt = prompts.forecast(q, now, extra)
     ways: list[tuple[str, str, dict]] = []  # model, remark for the log, options
-    if member.half_price and research and purse.left() >= config.QUEUE_SECONDS + config.AFTER_QUEUE_SECONDS:
+    if member.half_price and research and purse.may_queue:
         ways.append((member.model, " (half price first)",
                      {"provider": member.half_price, "seconds": config.QUEUE_SECONDS,
                       "silence": config.QUEUE_SECONDS}))
@@ -131,25 +135,26 @@ def opinion(q: Question, purse: Purse, member: Forecaster, extra: str, now: date
     bought = 0                              # in the queue, without a usable answer
     for model, remark, more in ways:
         name = model.split("/")[-1] + remark
+        start, reply = time.monotonic(), None
         try:
-            reply = purse.ask(model, prompt, buys=1 if remark else 2 - bought, **options, **more)
-        except ModelError as error:
-            notes.append(f"{name}: {error}")
+            reply = purse.ask(model, prompt, buys=1 if remark else 2 - bought, worth=worth, **options, **more)
+            answer = _read(q, purse, reply)
+        except (ModelError, BadAnswer) as error:
+            lost = reply.cost if reply else error.cost + worth * error.unpriced
+            notes.append(f"{name}: {error}" + (f" (about ${lost:.2f} lost)" if lost > 0.01 else ""))
             # Research that is, or may be, paid for is bought twice at most: in the queue and then, whatever
             # went wrong there, at full price; or twice at full price. No substitute after that.
-            if research and (error.unpriced or error.cost > 0.01):
+            if reply or research and lost > 0.01:
                 if not remark:
                     break
                 bought = 1
+            if remark and (bought or time.monotonic() - start > config.QUEUE_SECONDS / 2):
+                purse.queue = False         # a refusal at once is no waste
             continue
-        try:
-            answer = _read(q, purse, reply)
-        except (ModelError, BadAnswer) as error:
-            notes.append(f"{name}: {error}")
-            if not remark:
-                break
-            bought = 1
-            continue
+        if remark:
+            purse.queue = True
+        if worth * reply.unpriced > 0.01:
+            notes.append(f"{name}: a first answer was cut (about ${worth * reply.unpriced:.2f} lost)")
         return Opinion(name, member.weight, answer, reply.text, reply.cost), model == member.model, notes
     raise ModelError(" | ".join(notes))
 
@@ -167,11 +172,11 @@ def _read(q: Question, purse: Purse, reply: Reply):
             raise first from None
 
 
-def work(q: Question, llm: OpenRouter, tier: Tier, reader=sources.read, clock=None) -> Result:
+def work(q: Question, llm: OpenRouter, tier: Tier, queue: bool, reader=sources.read, clock=None) -> Result:
     clock = clock or (lambda: datetime.now(timezone.utc))
     left = q.seconds_left(clock())
     total = min(config.QUESTION_SECONDS, left - 30)
-    purse = Purse(llm, total * 5 / 6)      # the last sixth is kept for the last resort
+    purse = Purse(llm, total * 5 / 6, queue)       # the last sixth is kept for the last resort
     try:
         return _work(q, purse, tier, reader, clock(), left > config.HURRY_SECONDS, total)
     except ModelError as error:
@@ -219,4 +224,4 @@ def _work(q: Question, purse: Purse, tier: Tier, reader, now: datetime, research
     forecast = answers.combine(q, [(o.answer, o.weight) for o in opinions])
     return Result(forecast, answers.comment(q, forecast, opinions, tier.name), answers.headline(q, forecast),
                   purse.cost, [f"{o.model} ${o.cost:.3f}" for o in opinions], len(tier.forecasters), purse.searches,
-                  weak, research and purse.searches == 0, problems)
+                  weak, research and purse.searches == 0, purse.queue, problems)

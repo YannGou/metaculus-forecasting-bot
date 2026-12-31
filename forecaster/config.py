@@ -27,9 +27,8 @@ SEASON_QUESTIONS = 330                    # announced: 300 to 350
 SEASON_CAP_USD = 50.0                     # the spending limit the key must carry, at most
 PRACTICE_CAP_USD = 6.0                    # most that the practice round may use
 STOP_BELOW_USD = 0.10                     # below this, stop instead of failing half-way
-TRIAL_NEEDS_USD = 1.0                     # the "test" mode uses the full tier on four questions
+TRIAL_NEEDS_USD = 1.25                    # the "test" mode: four questions, all at once, if the queue is too slow
 QUESTION_CAP_USD = 0.45                   # no new research for a question beyond this
-UNPRICED_USD = 0.05                       # counted for research cut before its price arrived
 
 
 @dataclass(frozen=True)
@@ -43,7 +42,8 @@ class Forecaster:
     engine: str                           # search index; a different one for each member
     searches: int
     pages: int
-    max_cost: float                       # dollars after which the model must stop searching
+    max_cost: float                       # dollars after which the model must stop searching; also what is
+                                          # counted for research cut before its price arrived
     half_price: dict | None = None        # hosts that sell the model at half price, in a slow queue
     fallback: str | None = None           # model to try if this one is unavailable
     provider: dict | None = None          # which hosts may serve the model
@@ -89,7 +89,6 @@ QUESTIONS_AT_ONCE = 5
 SOURCES_SECONDS = 4 * 60                  # longest wait for the free sources
 QUESTION_SECONDS = 40 * 60                # longest time spent on one question (each stays open 3 hours)
 QUEUE_SECONDS = 20 * 60                   # the half-price queue: about five steps, which may have to wait
-AFTER_QUEUE_SECONDS = 5 * 60              # enough to buy the same research at full price if the queue is too slow
 MODEL_CALL_SECONDS = 20 * 60              # a call cut short is often still paid for: be patient
 SILENCE_SECONDS = 120                     # nothing at all received for this long: give up
 MIN_SECONDS_LEFT = 60                     # closer to the deadline, give up
@@ -101,6 +100,8 @@ PAID_TRIES = 2                            # a question that failed this many tim
 OUTAGE_RUNS = 3                           # runs in a row without Metaculus or OpenRouter before an alert
 WEAK_QUESTIONS = 6                        # questions in a row without the main model before an alert
 BARE_QUESTIONS = 3                        # questions in a row without any web search before an alert
+SLOW_QUESTIONS = 3                        # questions in a row lost in the half-price queue before leaving it...
+QUEUE_AGAIN = 10                          # ... and trying it again for one question out of this many
 PRICE_QUESTIONS = 10                      # compare what was paid with what was planned every so many questions
 PRICE_LIMIT = 1.2                         # alert when it is this many times more
 BINARY_RANGE = (0.02, 0.98)
